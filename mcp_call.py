@@ -12,12 +12,14 @@ recommended way to pass arguments containing Windows paths.
 Prints the tool result as JSON. Reuses a session id cached in .mcp_session.
 """
 import json
+import os
 import sys
 import pathlib
 
 import httpx
 
-BASE = "http://127.0.0.1:8422/mcp"
+# 默认连 8422；用 MCP_URL 覆盖（服务跑在别的端口时，例如同时测两套配置）。
+BASE = os.environ.get("MCP_URL", "http://127.0.0.1:8422/mcp")
 HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
@@ -26,13 +28,18 @@ CACHE = pathlib.Path(__file__).resolve().parent / ".mcp_session"
 
 
 def load_args(raw: str) -> dict:
-    """Parse tool arguments from a literal JSON string, '@file' or '-' (stdin)."""
+    """Parse tool arguments from a literal JSON string, '@file' or '-' (stdin).
+
+    读文件用 ``utf-8-sig``：Windows 上 ``Set-Content -Encoding UTF8`` 与记事本都会写
+    BOM，而带 BOM 的 JSON 会让 ``json.loads`` 报 "Unexpected UTF-8 BOM"——那是一次
+    纯属工具链的失败，没有任何诊断价值。
+    """
     raw = raw.strip()
     if raw == "-":
-        raw = sys.stdin.read()
+        raw = sys.stdin.read().lstrip("\ufeff")
     elif raw.startswith("@"):
-        raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8")
-    return json.loads(raw) if raw else {}
+        raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8-sig")
+    return json.loads(raw) if raw.strip() else {}
 
 
 def post(client: httpx.Client, payload: dict, sid: str | None):

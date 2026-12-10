@@ -65,7 +65,14 @@ NOISE_HOST_SUFFIXES = (
 )
 
 
-def _is_noise(host: str, path: str) -> bool:
+def _is_noise(host: str, path: str, builtin: bool = True) -> bool:
+    """是否为噪音端点。``builtin=False`` 时关掉内置规则（设置项可调）。
+
+    站点档案（``site_profiles/``）的站点专属规则不受该开关影响——那是用户
+    显式配置的，不是「内置猜测」。
+    """
+    if not builtin:
+        return False
     if host in NOISE_DOMAINS or host.endswith(NOISE_HOST_SUFFIXES):
         return True
     return any(re.search(p, path, re.I) for p in NOISE_PATH_PATTERNS)
@@ -683,9 +690,14 @@ def analyze_capture(
     tracking_domains: set[str] | None = None,
     response_bytes_threshold: int = 1024 * 1024,
     sample_count_threshold: int = 50,
+    builtin_noise_rules: bool = True,
 ) -> dict[str, Any]:
     """分析一次抓包。response_bytes_threshold / sample_count_threshold 为
-    Issue #2 的体积与频次启发式阈值（只产生 review_suggested 标记）。"""
+    Issue #2 的体积与频次启发式阈值（只产生 review_suggested 标记）。
+
+    ``builtin_noise_rules=False`` 关掉内置噪音规则（埋点域名/框架元数据路径），
+    体积与频次启发式、站点档案仍然生效。
+    """
     events = _load_events(session_dir / "capture.jsonl")
     tracking_domains = tracking_domains or set()
     requests = {event.get("requestId"): event for event in events if event.get("type") == "request"}
@@ -803,7 +815,7 @@ def analyze_capture(
             })
     # ---- C-3: 噪音标记（不删除，保留人工复核权） --------------------------
     for endpoint in endpoints:
-        endpoint["noise"] = _is_noise(endpoint["host"], endpoint["path"])
+        endpoint["noise"] = _is_noise(endpoint["host"], endpoint["path"], builtin_noise_rules)
 
     # ---- Issue #15: 可独立生成性标记（标记不删除，保留人工复核权） --------
     for endpoint in endpoints:

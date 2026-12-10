@@ -12,7 +12,15 @@ from typing import Any
 
 from . import dialog
 from .domain import same_site
-from .redaction import is_auth_candidate, redact_headers, redact_payload
+from .redaction import (
+    STANDARD,
+    RedactionPolicy,
+    is_auth_candidate,
+    redact_headers,
+    redact_payload,
+    redact_response_body,
+    redact_url_query,
+)
 from .storage import SessionStore, utc_now
 
 
@@ -39,13 +47,30 @@ class CaptureSession:
         "否 = 还没登好（浏览器保持打开）"
     )
 
-    def __init__(self, session_id: str, url: str, store: SessionStore, response_limit: int, idle_timeout: int, auth_state_path: str | None = None) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        url: str,
+        store: SessionStore,
+        response_limit: int,
+        idle_timeout: int,
+        auth_state_path: str | None = None,
+        *,
+        policy: RedactionPolicy | None = None,
+        over_limit_behavior: str = "drop",
+        script_save_limit: int = 2 * 1024 * 1024,
+    ) -> None:
         self.session_id = session_id
         self.url = url
         self.store = store
+        # 0 = 不限制（改造后新增的语义：此前 0 会被配置校验直接拒绝）。
         self.response_limit = response_limit
         self.idle_timeout = idle_timeout
         self.auth_state_path = auth_state_path
+        # 脱敏策略在会话创建时固定：中途改设置不会让同一次抓包前后写法不一致。
+        self.policy = policy or STANDARD
+        self.over_limit_behavior = over_limit_behavior
+        self.script_save_limit = script_save_limit
         self.status = "authenticating" if not auth_state_path else "capturing"
         self.auth_ready = bool(auth_state_path)
         # 仅上报：目标域上是否出现名字像凭据的 Cookie。**不驱动状态流转**——
@@ -253,11 +278,17 @@ class CaptureSession:
         cdp.on("Network.loadingFailed", lambda event: asyncio.create_task(self.emit({"type": "loading_failed", **event})))
         cdp.on("Network.webSocketCreated", lambda event: asyncio.create_task(self.emit({"type": "websocket", **event})))
 
-    @staticmethod
-    def _redacted_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    def _redacted_headers(self, headers: dict[str, Any] | None) -> dict[str, str]:
         """合并后的头必须统一走 redact_headers——Cookie 脱敏成 ``name=***``，
         analyzer 正是靠它提取 cookie_names 判定站点鉴权。"""
-        return redact_headers(headers or {})
+        return redact_headers(headers or {}, self.policy)
+
+    def _redacted_url(self, url: Any) -> Any:
+        """按策略抹掉 URL query 里的凭据值（仅 strict / custom 开启时生效）。
+
+        路径与参数名保持不变，端点归并因此不受影响。
+        """
+        return redact_url_query(url, self.policy) if isinstance(url, str) else url
 
     async def on_request(self, event: dict[str, Any], cdp: Any) -> None:
         if self.status != "capturing":
@@ -265,14 +296,14 @@ class CaptureSession:
         self.last_activity = time.monotonic()
         request = event.get("request", {})
         body = request.get("postData")
-        redacted_body, token_paths, shape_meta = redact_payload(body)
+        redacted_body, token_paths, shape_meta = redact_payload(body, self.policy)
         request_id = event.get("requestId", "")
         # Issue #1: 合并 requestWillBeSent 与（通常先到的）ExtraInfo 里的头。
         extra = self._take_pending_extra(request_id)
         extra_headers = (extra or {}).get("headers", {}) if isinstance(extra, dict) else {}
         record = {
             "type": "request", "ts": utc_now(), "requestId": request_id,
-            "url": request.get("url"), "method": request.get("method"),
+            "url": self._redacted_url(request.get("url")), "method": request.get("method"),
             "headers": self._redacted_headers(_merge_headers(request.get("headers", {}), extra_headers)),
             "postData": redacted_body,
             "resourceType": event.get("type"), "auth_candidate": is_auth_candidate(request.get("url", ""), body),
@@ -333,8 +364,8 @@ class CaptureSession:
         response = event.get("response", {})
         await self.emit({
             "type": "response", "ts": utc_now(), "requestId": event.get("requestId"),
-            "status": response.get("status"), "url": response.get("url"),
-            "headers": redact_headers(response.get("headers", {})),
+            "status": response.get("status"), "url": self._redacted_url(response.get("url")),
+            "headers": redact_headers(response.get("headers", {}), self.policy),
             "mimeType": response.get("mimeType"), "resourceType": event.get("type"),
         })
 
@@ -357,17 +388,44 @@ class CaptureSession:
                 scripts_dir = self.directory / "scripts"
                 scripts_dir.mkdir(parents=True, exist_ok=True)
                 script_path = scripts_dir / f"{request_id.replace(':', '_')}.js"
-                script_path.write_bytes(decoded[: 2 * 1024 * 1024])
-            # Issue #2: 超限时**完全不写入 body**，只保留元数据（size / 截断标记）。
-            # 修复前是「截断后照写」，每轮仍向 capture.jsonl 灌入 response_limit 字节。
-            if size > self.response_limit:
+                # script_save_limit = 0 表示不限制（加密检测可能要看完整 JS 找公钥）。
+                if self.script_save_limit > 0:
+                    script_path.write_bytes(decoded[: self.script_save_limit])
+                else:
+                    script_path.write_bytes(decoded)
+            # 响应体上限：0 = 不限制。超限时按 over_limit_behavior 处理：
+            #   drop     整条丢弃，只留元数据（改造前的行为，默认）；
+            #   truncate 保留前 N 字节并标记 body_truncated（有内容总比没有强）；
+            #   store    完整保留（等价于上限填 0，但保留「本应收紧」的语义）。
+            over_limit = self.response_limit > 0 and size > self.response_limit
+            behavior = self.over_limit_behavior if over_limit else "store"
+            if behavior == "drop":
                 await self.emit({"type": "response_body", "requestId": request_id, "body": None,
                                  "body_truncated": True, "body_dropped": True,
-                                 "size": size, "base64Encoded": encoded})
+                                 "size": size, "stored_size": 0, "base64Encoded": encoded,
+                                 "over_limit_behavior": "drop"})
+            elif behavior == "truncate":
+                if encoded:
+                    kept_body = base64.b64encode(decoded[: self.response_limit]).decode("ascii")
+                    kept_size = len(decoded[: self.response_limit])
+                else:
+                    kept_text = decoded[: self.response_limit].decode("utf-8", errors="replace")
+                    kept_body = kept_text
+                    kept_size = len(kept_text.encode("utf-8"))
+                await self.emit({"type": "response_body", "requestId": request_id, "body": kept_body,
+                                 "body_truncated": True, "body_dropped": False,
+                                 "size": size, "stored_size": kept_size, "base64Encoded": encoded,
+                                 "over_limit_behavior": "truncate"})
             else:
-                await self.emit({"type": "response_body", "requestId": request_id, "body": body,
+                # 完整保留。strict / custom 开启 response_body 时才对 **JSON** 体脱敏，
+                # 且脱敏后原始格式会变（重新紧凑序列化）——这是 strict 的已知代价。
+                stored_body = body
+                if not encoded:
+                    stored_body = redact_response_body(body, self.policy)
+                await self.emit({"type": "response_body", "requestId": request_id, "body": stored_body,
                                  "body_truncated": False, "body_dropped": False,
-                                 "size": size, "base64Encoded": encoded})
+                                 "size": size, "stored_size": size, "base64Encoded": encoded,
+                                 "over_limit_behavior": "store"})
         except Exception as exc:
             await self.emit({"type": "response_body", "requestId": request_id, "body_unavailable_reason": type(exc).__name__})
         finally:
@@ -439,4 +497,23 @@ class CaptureSession:
             return self.metadata()
 
     def metadata(self) -> dict[str, Any]:
-        return {"session_id": self.session_id, "url": self.url, "status": self.status, "stop_reason": self.stop_reason, "pause_reason": self.pause_reason, "endpoint_count": self.endpoint_count, "created_at": utc_now(), "auth_state_path": self.auth_state_path, "auth_evidence": self.auth_evidence}
+        metadata = {
+            "session_id": self.session_id, "url": self.url, "status": self.status,
+            "stop_reason": self.stop_reason, "pause_reason": self.pause_reason,
+            "endpoint_count": self.endpoint_count, "created_at": utc_now(),
+            "auth_state_path": self.auth_state_path, "auth_evidence": self.auth_evidence,
+            # 抓包时用的设置快照摘要——事后能说清「这份数据是在什么模式下抓的」。
+            "redaction_level": self.policy.level_name,
+            "capture_settings": {
+                "response_body_limit": self.response_limit,
+                "over_limit_behavior": self.over_limit_behavior,
+                "script_save_limit": self.script_save_limit,
+            },
+        }
+        if not self.policy.active:
+            metadata["redaction_full"] = True
+            metadata["warning"] = (
+                "本会话使用「完整保留」模式：capture.jsonl 含真实凭据与业务数据，"
+                "请仅用于测试账号与测试数据，分享前先人工清洗。"
+            )
+        return metadata

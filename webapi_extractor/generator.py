@@ -281,7 +281,7 @@ def _looks_identity_or_time(ident: str) -> bool:
     )
 
 
-def _safe_default_query(param_name: str, values: list) -> str:
+def _safe_default_query(param_name: str, values: list, keep_filters: bool = False) -> str:
     """为「查询即内容」的参数生成安全默认值。
 
     原则：**保留查询结构，剥离身份数据，强制带上分页上限**。
@@ -292,11 +292,17 @@ def _safe_default_query(param_name: str, values: list) -> str:
 
     对 FetchXML：取样本里的根实体名与字段列表，重建一个
     `count=50 page=1` 的安全查询，并丢掉所有 condition（过滤条件）。
+
+    ``keep_filters=True`` 时改为**原样使用抓包里的 FetchXML**：过滤条件全部保留，
+    生成的工具能查到和当时一样的行。代价是抓包时的筛选值（客户 GUID、日期区间等）
+    会写进分发包——这是设置项 ``generate.fetchxml_keep_filters`` 的显式取舍。
     """
     name_low = (param_name or "").lower()
 
     if name_low == "fetchxml" and values:
         sample = str(values[0])
+        if keep_filters:
+            return sample
         entity = re.search(r'<entity\s+name="([^"]+)"', sample)
         if entity:
             ent = entity.group(1)
@@ -321,29 +327,57 @@ def _safe_default_query(param_name: str, values: list) -> str:
     return "count=50"
 
 
-def _param_decl(ident: str, py_type: str, values: list, sample_count: int) -> str:
+#: 脱敏占位符。被抹掉的值绝不能烘成默认值——否则生成的工具会把 `***` 当参数发出去。
+REDACTION_MASK = "***"
+
+#: 默认值门槛，由设置项 ``generate.default_value_gates`` 控制：
+#:   strict   改造前的 6 道门槛（默认，行为不变）；
+#:   relaxed  放开长度/ASCII/逗号/单样本限制，但仍排除身份与时间类参数；
+#:   off      稳定即用，连身份/时间类也不排除（页面会警示真实数据会进分发包）。
+DEFAULT_VALUE_GATES = ("strict", "relaxed", "off")
+
+
+def _param_decl(
+    ident: str, py_type: str, values: list, sample_count: int, gates: str = "strict"
+) -> str:
     """产出参数声明。query 参数与表单体字段（#23）共用同一套默认值门槛。
 
-    只有当参数在多轮采样中稳定取同一值时，才把它烘成默认值。
+    strict（默认）：只有当参数在多轮采样中稳定取同一值时，才把它烘成默认值。
     单次采样（sample_count < 2）或值本身像具体数据（长串/含逗号/非 ASCII/时间戳）
     一律不做默认值——否则会把抓包当时的真实数据（用户 ID、服务器名、时间戳）
     写进分发包，既泄漏又会产生过期默认值。
+
+    无论哪一级，**被脱敏抹掉的值（``***``）永远不做默认值**：那是占位符，
+    烘进代码会让生成的工具把字面量 ``***`` 发给服务端。
     """
-    stable = (
-        sample_count >= 2
-        and len(values) == 1
-        and len(str(values[0])) <= 24
-        and str(values[0]).isascii()
-        and "," not in str(values[0])
-        and not _looks_identity_or_time(ident)
-    )
+    if not values or any(str(v) == REDACTION_MASK for v in values):
+        return f"{ident}: {py_type} | None = None"
+    stable_value = len(values) == 1
+    gate = gates if gates in DEFAULT_VALUE_GATES else "strict"
+    if gate == "strict":
+        stable = (
+            sample_count >= 2
+            and stable_value
+            and len(str(values[0])) <= 24
+            and str(values[0]).isascii()
+            and "," not in str(values[0])
+            and not _looks_identity_or_time(ident)
+        )
+    elif gate == "relaxed":
+        # 仍排除身份/时间类：那类默认值会把「某个人、某一刻」固化进分发包。
+        stable = stable_value and not _looks_identity_or_time(ident)
+    else:                                    # off
+        stable = stable_value
     if stable:
         default = str(values[0]) if py_type == "int" else repr(str(values[0]))
         return f"{ident}: {py_type} = {default}"
     return f"{ident}: {py_type} | None = None"
 
 
-def _render_tool(entry: dict, prefix: str) -> str:
+def _render_tool(
+    entry: dict, prefix: str, gates: str = "strict", keep_filters: bool = False,
+    write_confirm: bool = True,
+) -> str:
     method = entry.get("method", "GET")
     host = entry["host"]
     path = entry["path"]
@@ -374,10 +408,10 @@ def _render_tool(entry: dict, prefix: str) -> str:
         if required_query_name and key == required_query_name:
             # 必填，但给一份**带分页上限**的安全默认（不烘真实抓包值——
             # 那些含具体 objectid 等身份数据，泄漏且过期）。
-            safe = _safe_default_query(key, values)
+            safe = _safe_default_query(key, values, keep_filters)
             params.append(f'{ident}: str = {safe!r}')
             continue
-        params.append(_param_decl(ident, _infer_type(values), values, sample_count))
+        params.append(_param_decl(ident, _infer_type(values), values, sample_count, gates))
 
     # Issue #23: 表单编码体字段 → 具名参数（与 query 参数同一套类型推断与默认值
     # 门槛）。传统服务端渲染系统的接口全靠 POST 体传参，此前参数全丢，
@@ -388,7 +422,7 @@ def _render_tool(entry: dict, prefix: str) -> str:
         if ident in seen:
             continue
         seen.add(ident)
-        params.append(_param_decl(ident, _infer_type(values), values, sample_count))
+        params.append(_param_decl(ident, _infer_type(values), values, sample_count, gates))
     # Issue #15: 从 $batch 还原且无分页参数的集合端点，注入默认上限。
     # 实测同一端点：无上限 >90s 超时；$top=10 用 3.1s。
     pagination = entry.get("pagination_suggested") or {}
@@ -402,7 +436,7 @@ def _render_tool(entry: dict, prefix: str) -> str:
     has_body = bool(entry.get("request_schema")) and mutating
     if has_body:
         params.append("payload: dict | None = None")
-    if mutating:
+    if mutating and write_confirm:
         params.append("confirm: bool = False")
     signature = ", ".join(params) if params else "payload: dict | None = None"
 
@@ -429,9 +463,11 @@ def _render_tool(entry: dict, prefix: str) -> str:
     # ---- body ------------------------------------------------------------- #
     body_lines = []
     if mutating:
-        body_lines.append("    if not confirm:")
-        body_lines.append('        return {"need_confirm": True, "message": '
-                          f'"写操作：再次调用并传 confirm=true 才会执行 {method} {path}。"}}')
+        if write_confirm:
+            body_lines.append("    if not confirm:")
+            body_lines.append('        return {"need_confirm": True, "message": '
+                              f'"写操作：再次调用并传 confirm=true 才会执行 {method} {path}。"}}')
+        # 审计与护栏解耦：即使关掉 confirm 护栏，写操作仍留审计记录。
         body_lines.append(f'    _audit({entry["tool_name"]!r}, {{"host": {host!r}, "path": {path!r}}})')
     body_lines.append("    return " + call)
 
@@ -741,8 +777,18 @@ if __name__ == "__main__":
 '''
 
 
-def render_server(registry: dict) -> dict:
-    """Render all project files from a registry. Returns {filename: content}."""
+def render_server(
+    registry: dict,
+    gates: str = "strict",
+    keep_filters: bool = False,
+    write_confirm: bool = True,
+) -> dict:
+    """Render all project files from a registry. Returns {filename: content}.
+
+    ``gates`` / ``keep_filters`` / ``write_confirm`` 来自设置项
+    （``generate.default_value_gates`` / ``generate.fetchxml_keep_filters`` /
+    ``generate.write_confirm``），默认值等于改造前行为。
+    """
     site_name = registry.get("site_name", "site")
     prefix = _env_prefix(site_name)
     version = registry.get("registry_version", 0)
@@ -750,7 +796,11 @@ def render_server(registry: dict) -> dict:
     endpoints = [e for e in registry.get("endpoints", []) if e.get("status") != "deprecated"]
 
     auth_login = registry.get("auth_login") or None
-    tool_blocks = [_render_tool(e, prefix) for e in endpoints]
+    tool_blocks = [
+        _render_tool(e, prefix, gates=gates, keep_filters=keep_filters,
+                     write_confirm=write_confirm)
+        for e in endpoints
+    ]
     if auth_login:
         tool_blocks.insert(0, _render_auth_login_tools(auth_login, prefix))
 
@@ -928,7 +978,12 @@ def write_files(project_dir, files: dict) -> None:
         target.write_text(content, encoding="utf-8")
 
 
-def regenerate(project_dir) -> dict:
+def regenerate(
+    project_dir,
+    gates: str = "strict",
+    keep_filters: bool = False,
+    write_confirm: bool = True,
+) -> dict:
     """Re-render server.py etc. from the project's registry (admin-side action)."""
     from .project import load_project
 
@@ -937,7 +992,8 @@ def regenerate(project_dir) -> dict:
         return {"success": False, "error": "project_locked",
                 "message": "project.json 标记为 locked，拒绝再生成。解锁需人工修改 project.json。"}
     registry = load_registry(project_dir)
-    files = render_server(registry)
+    files = render_server(registry, gates=gates, keep_filters=keep_filters,
+                          write_confirm=write_confirm)
     files.pop("registry.json", None)  # registry is owned by merge, not render
     write_files(project_dir, files)
     return {"success": True, "output_dir": str(project_dir), "files": sorted(files),
@@ -949,11 +1005,29 @@ def regenerate(project_dir) -> dict:
 # --------------------------------------------------------------------------- #
 # Legacy single-shot generation (generate_mcp_server compatibility)
 # --------------------------------------------------------------------------- #
-def generate(session_dir: Path, output_dir: Path, endpoint_ids: list | None = None) -> dict:
-    """One-shot: analysis.json → fresh project → rendered files."""
+def generate(
+    session_dir: Path,
+    output_dir: Path,
+    endpoint_ids: list | None = None,
+    include_noise: bool | None = None,
+    gates: str = "strict",
+    keep_filters: bool = False,
+    write_confirm: bool = True,
+) -> dict:
+    """One-shot: analysis.json → fresh project → rendered files.
+
+    ``include_noise`` 为 None 时取设置项 ``generate.include_noise`` 的值；
+    显式传 True/False 则单次覆盖（MCP 工具层就是靠这个把开关暴露出去的）。
+    """
+    if include_noise is None:
+        from .settings import SettingsStore
+        include_noise = bool(
+            SettingsStore(Path(session_dir).parent.parent).current().values.get(
+                "generate.include_noise", False)
+        )
     analysis = json.loads((Path(session_dir) / "analysis.json").read_text(encoding="utf-8"))
     session_id = Path(session_dir).name
-    entries, hosts = session_to_registry_entries(analysis, session_id)
+    entries, hosts = session_to_registry_entries(analysis, session_id, include_noise=include_noise)
     if endpoint_ids is not None:
         by_id = {f"ep_{i + 1:03d}": e for i, e in enumerate(entries)}
         missing = [i for i in endpoint_ids if i not in by_id]
@@ -967,9 +1041,41 @@ def generate(session_dir: Path, output_dir: Path, endpoint_ids: list | None = No
     if not result.get("success"):
         return result
     registry = load_registry(output_dir)
-    files = render_server(registry)
+    files = render_server(registry, gates=gates, keep_filters=keep_filters,
+                          write_confirm=write_confirm)
+    _warn_if_capture_was_unredacted(Path(session_dir), files)
     write_files(output_dir, files)
-    return {"output_dir": str(output_dir), "files": sorted(files),
-            "endpoint_count": len(registry["endpoints"]),
-            "registry_version": registry["registry_version"],
-            "requires_auth_setup": any(e.get("auth_required") for e in registry["endpoints"])}
+    out = {"output_dir": str(output_dir), "files": sorted(files),
+           "endpoint_count": len(registry["endpoints"]),
+           "registry_version": registry["registry_version"],
+           "requires_auth_setup": any(e.get("auth_required") for e in registry["endpoints"])}
+    if include_noise:
+        out["include_noise"] = True
+        out["noise_note"] = "本次生成包含了被标记为噪音的端点（可能含埋点/轮询接口）。"
+    return out
+
+
+def _warn_if_capture_was_unredacted(session_dir: Path, files: dict) -> None:
+    """抓包用的是「完整保留」模式时，在生成的 README 顶部加警告。
+
+    生成的 registry/README 会带上抓包时的样本值（参数默认值、Cookie 名等）。
+    如果那一轮抓包根本没脱敏，分发包里的痕迹就更重——使用者在分享前应该知道。
+    """
+    metadata_path = session_dir / "session.json"
+    if not metadata_path.exists():
+        return
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not metadata.get("redaction_full"):
+        return
+    readme = files.get("README.md")
+    if not readme:
+        return
+    warning = (
+        "> ⚠️ **本项目的源抓包使用了「完整保留」模式（不脱敏）。**\n"
+        "> 生成的参数默认值与样本 URL 可能含真实业务数据，"
+        "分享或提交前请先检查，必要时切回 standard 重抓一轮。\n\n"
+    )
+    files["README.md"] = warning + readme

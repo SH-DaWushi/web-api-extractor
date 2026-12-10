@@ -15,6 +15,13 @@
 - **用户中途直接关掉浏览器也会自动收尾**，不必手动 `stop_capture`：会话转为 `stopped`、
   `stop_reason=browser_closed`，已抓到的记录仍在磁盘上。数据够用就继续 `analyze_traffic`，
   不够就重新 `start_capture`。
-- 超过响应上限（默认 256 KB）的响应**整条丢弃 body**（不是截断保留前 N 字节），该端点因此
-  拿不到响应 Schema。要抓这类接口就调高 `WEB_API_EXTRACTOR_RESPONSE_LIMIT` 后重抓一轮
-  （详见 `docs/reference.md` 的「数据目录体积与响应上限语义」）。
+- 超过响应上限（默认 256 KB）时，默认行为是**整条丢弃 body**（`drop`，不是截断），该端点因此
+  拿不到响应 Schema。三种处理方式（`capture.over_limit_behavior`）：
+  - `drop`：整条丢弃（默认）；
+  - `truncate`：保留前 N 字节并标记 `body_truncated`（有内容总比没有强）；
+  - `store`：完整保留（也可直接把 `capture.response_body_limit` 设为 `0`）。
+  改法是 `update_settings(values={"capture.response_body_limit": 0})` 或让用户打开设置页；
+  详细语义见 `docs/reference.md` 的「设置」与「数据目录体积与响应上限语义」。
+- 会话元数据里记了 `redaction_level`（脱敏级别）与 `capture_settings`。若看到
+  `redaction_full: true`，说明这次抓包**没有脱敏**——`capture.jsonl` 含真实凭据，
+  分享前必须先切回 `standard` 重抓或人工清洗。

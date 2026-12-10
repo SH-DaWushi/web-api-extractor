@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """`server.py` 工具层的迭代链路契约。
 
 `runbook/06-iterate.md` 让 Agent 调的就是这几个工具（`diff_capture` / `merge_capture` /
@@ -201,7 +201,7 @@ class TestToolCallsAreAudited:
         await lab.web.merge_capture(project, session)
         await lab.web.regenerate_server(project)
 
-        log = lab.web.settings.audit_path.read_text(encoding="utf-8")
+        log = lab.web.current_settings().audit_path.read_text(encoding="utf-8")
         assert "merge_capture" in log and "regenerate_server" in log
 
     async def test_audit_log_does_not_leak_credentials(self, lab):
@@ -210,7 +210,7 @@ class TestToolCallsAreAudited:
         session = lab.write_session("s1", [_ep("pets")])
         await lab.web.merge_capture(project, session)
 
-        log = lab.web.settings.audit_path.read_text(encoding="utf-8")
+        log = lab.web.current_settings().audit_path.read_text(encoding="utf-8")
         assert "JSESSIONID" not in log
 
 
