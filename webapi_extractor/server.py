@@ -304,9 +304,15 @@ async def generate_mcp_server(
     output_dir: str,
     endpoint_ids: list[str] | None = None,
     include_noise: bool | None = None,
+    overwrite: bool = False,
     language: str = "python",
     framework: str = "fastmcp",
 ) -> dict[str, Any]:
+    """生成 MCP 项目。默认**拒绝**覆盖已有项目，避免静默清空端点与人工编辑。
+
+    增量更新请用 `diff_capture` / `merge_capture`；确实要整份重建时传 `overwrite=true`
+    （仍会拒绝 `locked` 的项目）。
+    """
     if language != "python" or framework != "fastmcp":
         return {"success": False, "error": "暂未支持，仅支持 python + fastmcp"}
     settings = current_settings()
@@ -317,6 +323,7 @@ async def generate_mcp_server(
             gates=settings.default_value_gates,
             keep_filters=settings.fetchxml_keep_filters,
             write_confirm=settings.write_confirm,
+            overwrite=overwrite,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}

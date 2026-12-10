@@ -56,8 +56,24 @@ def save_registry(project_dir: str | Path, registry: dict[str, Any]) -> None:
     path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def init_project(project_dir: str | Path, site_name: str) -> dict[str, Any]:
+def project_exists(project_dir: str | Path) -> bool:
+    """目标目录里是否已存在一个项目（以 registry.json 或 project.json 为准）。"""
     directory = project_path(project_dir)
+    return (directory / "registry.json").exists() or (directory / "project.json").exists()
+
+
+def init_project(project_dir: str | Path, site_name: str, exist_ok: bool = False) -> dict[str, Any]:
+    """初始化一个**新**项目。
+
+    ``exist_ok=False``（默认）时，若目标目录已是项目则抛 ``FileExistsError``——
+    这条保护是为了防止「重新生成」把用户的项目静默清空：``init_project`` 会覆写
+    ``project.json``（locked 被抹成 False、registry_version 归 0）并重建空的
+    ``registry.json``，既存的端点、人工写的 description/notes 与锁定状态全部丢失，
+    而且**不报错**。增量更新请走 ``merge_registry``。
+    """
+    directory = project_path(project_dir)
+    if not exist_ok and project_exists(directory):
+        raise FileExistsError(f"目标目录已是项目，拒绝初始化覆盖：{project_dir}")
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "captures").mkdir(exist_ok=True)
     project = {"site_name": site_name, "registry_version": 0, "locked": False,

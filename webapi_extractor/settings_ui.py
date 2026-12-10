@@ -102,16 +102,43 @@ class SettingsApi:
     # 变更
     # ------------------------------------------------------------------ #
     def update(self, values: Mapping[str, Any], acknowledge_full: bool = False) -> dict[str, Any]:
+        """应用一次设置变更（页面「保存」或 ``update_settings`` 工具）。
+
+        ``values`` 可以只含要改的项（工具调用），也可以是页面提交的整份表单。
+        两者都要正确处理「级别 vs 细项」的关系：
+
+          * 级别不是 ``custom`` 时，页面回传的细项只是预设的**显示值**，不是用户的选择，
+            不落盘——否则切到「自定义」会看到上一次级别留下的残影；
+          * 级别是 ``custom`` 时，细项就是用户的选择，必须落盘；
+          * 只改一个无关项时，其它已保存的项必须原样保留（这是 #4 回归的核心）。
+        """
         before = self.store.current()
-        candidate = dict(before.values)
-        candidate.update(values)
-        candidate = materialize(candidate)
-        if candidate.get("redaction.level") == "full" and not acknowledge_full:
+        candidate = materialize({**before.values, **dict(values)})
+        target_level = candidate.get("redaction.level")
+        # 只在**本次请求确实把级别切到 full** 时要求确认。
+        # 若当前已经处于 full、本次只是改别的项，不应该再拦一次——否则用户每改一项都要
+        # 重新勾一次承诺项。
+        switching_to_full = target_level == "full" and before.level != "full"
+        if switching_to_full and not acknowledge_full:
             raise ValueError(
                 "切换到「完整保留」需要显式确认：勾选页面上的承诺项后再保存。"
                 "该模式会把真实凭据与业务数据原样写入 capture.jsonl。"
             )
-        resolved = self.store.save(values)
+
+        patch = dict(values)
+        if target_level != "custom":
+            # 非 custom：细项完全由级别预设决定，从补丁里剔除（含页面回传的显示值）
+            for key in list(patch):
+                if key in SPEC and SPEC[key].custom_only:
+                    del patch[key]
+        else:
+            # custom：用户显式给过的细项**原样保留**（不能覆盖）；用户没给的细项沿用当前生效值，
+            # 这样从别的级别切到 custom 时不会把已有选择丢成预设默认。
+            for key in SPEC:
+                if SPEC[key].custom_only and key not in patch:
+                    patch[key] = before.values.get(key)
+
+        resolved = self.store.save_partial(patch)
         self._record(before, resolved)
         return self._change_result(resolved)
 
@@ -125,14 +152,28 @@ class SettingsApi:
         return self.store.export_payload()
 
     def import_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """导入一份设置文件：**整份替换**（不是与当前值合并）。
+
+        替换语义与页面上的「导入将覆盖当前全部设置」提示一致。导入内容同样要经过
+        「级别 vs 细项」的收敛：非 custom 的细项不落盘。
+        """
         before = self.store.current()
         stored = payload.get("values", payload.get("settings", payload))
         if not isinstance(stored, Mapping):
             raise ValueError("导入内容缺少 values 对象")
-        candidate = materialize({**before.values, **dict(stored)})
+        candidate = materialize({**default_values(), **dict(stored)})
         if candidate.get("redaction.level") == "full" and not payload.get("acknowledge_full"):
             raise ValueError("导入内容要求「完整保留」模式；请在导入确认框里勾选已知晓。")
-        resolved = self.store.import_payload(payload)
+
+        patch = dict(stored)
+        if candidate.get("redaction.level") != "custom":
+            for key in list(patch):
+                if key in SPEC and SPEC[key].custom_only:
+                    del patch[key]
+
+        # 整份替换：先清空，再写入导入内容
+        self.store.reset()
+        resolved = self.store.save_partial(patch)
         self._record(before, resolved, reason="import")
         return self._change_result(resolved)
 
