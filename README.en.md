@@ -140,7 +140,7 @@ A tool set you can **keep using and keep extending**:
 | **Download files** | Downloads are treated like any other response — not distinguished, not written to disk |
 | **GraphQL** | Treated as an ordinary endpoint; query semantics are not expanded |
 | **Binary interfaces** | Responses such as protobuf are not decoded, so no structured fields can be extracted |
-| **Response schemas for large endpoints** | A response over 256 KB is dropped **entirely** (not truncated), so no response structure is available |
+| **Response schemas for large endpoints** | By default a response over 256 KB is dropped **entirely** (not truncated), so no response structure is available; the settings page can switch this to truncation or remove the limit |
 | **Automatic renewal for pure-Cookie / SSO sites** | No automatic re-login for these; expiry requires re-authorizing once |
 | **Machines without a desktop** | Capture and login must open a real browser window |
 
@@ -156,6 +156,30 @@ A tool set you can **keep using and keep extending**:
 
 ---
 
+## Want to change the behaviour? Open the settings page
+
+The defaults favour safety: credentials become `***`, and oversized responses are dropped entirely.
+On real systems those defaults sometimes **get in the way of the result** — for example a list
+endpoint whose response exceeds the ceiling, so no response structure is ever available.
+
+Every such trade-off is now a setting you can change in the browser, **applied immediately without a
+restart**:
+
+- **Redaction level**: `Full` (redact nothing) / `Standard` (default) / `Strict` (also redacts URLs
+  and response bodies) / `Custom`;
+- **Response body ceiling**: truncate instead of drop, or set it to 0 (unlimited);
+- **Analysis and generation**: whether noise endpoints are generated, parameter default-value gates,
+  whether FetchXML filters are kept.
+
+> ⚠️ With **Full** redaction, **use test accounts and test data only** — the capture file will contain
+> real accounts, passwords and business data verbatim. Turning it on requires an explicit
+> acknowledgement on the page.
+
+Settings page: `http://127.0.0.1:8422/settings` (the AI opens it for you; it can also run on its own
+when the service is not up). Full details in the technical documentation's "Settings" section.
+
+---
+
 ## How it works
 
 In one sentence: **it opens a real browser alongside you, records every operation you perform,
@@ -164,7 +188,7 @@ and turns them into tools.**
 You do not need to follow what happens in between — that is the AI's job.
 
 > For the technical implementation (endpoint normalization, the exact scope of redaction,
-> encryption detection, generator capabilities, environment variables, the full list of 21 tools,
+> encryption detection, generator capabilities, environment variables, the full list of 23 tools,
 > the platform matrix, and the known boundaries), see **[Learn more](#learn-more)** at the end.
 
 ---
@@ -196,7 +220,8 @@ semantics** all live in the technical documentation:
 
 | What you want to know | Chapter |
 |---|---|
-| What the 21 tools are and what arguments each takes | "Tool list", "Tool argument quick reference" |
+| What the 23 tools are and what arguments each takes | "Tool list", "Tool argument quick reference" |
+| How to change the redaction level, response ceiling, or generation strategy | "Settings (settings.json and the local settings page)" |
 | Which systems / features are out of scope | "Capability boundaries (what it cannot do)" |
 | How far Windows, macOS, and Linux are each supported | "Platform matrix" |
 | Exactly how credentials and data are stored, and how far redaction goes | "Security design" |

@@ -27,17 +27,36 @@ from .project import (
     merge_registry,
     session_to_registry_entries,
 )
+from .settings import SettingsStore
+from .settings_ui import SettingsApi, register_on_mcp
 from .storage import SessionStore, utc_now
 
 
-settings = Settings.from_environment()
-settings.ensure_directories()
-store = SessionStore(settings.sessions_dir)
-audit = AuditLog(settings.audit_path)
+# 启动时解析一次以准备数据目录；之后每次使用都通过 settings_store 现读，
+# 使得设置页保存后无需重启即可对「新建会话」与「下一次分析/生成」生效。
+_bootstrap = Settings.from_environment()
+_bootstrap.ensure_directories()
+
+settings_store = SettingsStore(_bootstrap.data_root)
+store = SessionStore(_bootstrap.sessions_dir)
+audit = AuditLog(_bootstrap.audit_path)
 store.recover_orphans()
 mcp = FastMCP("Web API Extractor")
-login_manager = LoginManager(settings.auth_states_dir)
+login_manager = LoginManager(_bootstrap.auth_states_dir)
 capture_sessions: dict[str, CaptureSession] = {}
+
+
+def current_settings() -> Settings:
+    """当前生效设置的不可变快照（设置页保存后自动反映最新值）。"""
+    return settings_store.to_settings()
+
+
+def _audit_settings(tool: str, params: dict[str, Any]) -> None:
+    audit.record(tool, params)
+
+
+settings_api = SettingsApi(settings_store, audit=_audit_settings)
+register_on_mcp(mcp, settings_api)
 
 
 async def _start_capture(capture: CaptureSession) -> None:
@@ -85,7 +104,7 @@ async def http_login(
     password: str,
     login_endpoint: str | None = None,
 ) -> dict[str, Any]:
-    return await perform_http_login(url, username, password, settings.auth_states_dir, login_endpoint)
+    return await perform_http_login(url, username, password, current_settings().auth_states_dir, login_endpoint)
 
 
 @mcp.tool()
@@ -107,13 +126,20 @@ async def start_capture(
     auth_state_path: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
+    settings = current_settings()
     active = [item for item in store.list_sessions() if item.get("status") in {"capturing", "paused", "stopping"}]
     if len(active) >= settings.max_sessions:
         return {"success": False, "error": "session_limit_reached", "active_sessions": active}
     session_id = session_id or new_session_id(url)
     if session_id in capture_sessions:
         return {"success": False, "error": "session_already_exists", "session_id": session_id}
-    capture = CaptureSession(session_id, url, store, settings.response_body_limit, settings.idle_timeout_seconds, auth_state_path)
+    capture = CaptureSession(
+        session_id, url, store, settings.response_body_limit, settings.idle_timeout_seconds,
+        auth_state_path,
+        policy=settings.policy,
+        over_limit_behavior=settings.over_limit_behavior,
+        script_save_limit=settings.script_save_limit,
+    )
     capture_sessions[session_id] = capture
     initial_status = "authenticating" if auth_state_path is None else "capturing"
     metadata = {
@@ -124,7 +150,20 @@ async def start_capture(
         "created_at": utc_now(),
         "status_history": [{"status": initial_status, "ts": utc_now()}],
         "endpoint_count": 0,
+        # 会话创建时的设置快照：事后能说清「这份数据是在什么模式下抓的」。
+        "redaction_level": settings.redaction_level,
+        "capture_settings": {
+            "response_body_limit": settings.response_body_limit,
+            "over_limit_behavior": settings.over_limit_behavior,
+            "script_save_limit": settings.script_save_limit,
+        },
     }
+    if not settings.policy.active:
+        metadata["redaction_full"] = True
+        metadata["warning"] = (
+            "本会话使用「完整保留」模式（不脱敏）：capture.jsonl 含真实凭据与业务数据，"
+            "请仅用于测试账号与测试数据，分享前先人工清洗。"
+        )
     store.write_metadata(session_id, metadata)
     import asyncio
     asyncio.create_task(_start_capture(capture))
@@ -136,7 +175,14 @@ async def start_capture(
         )
     else:
         message = "请让用户正常操作网站，完成后回来告诉我或调用 stop_capture() 完成收集。"
-    return {"session_id": session_id, "status": initial_status, "message": message}
+    result = {"session_id": session_id, "status": initial_status, "message": message,
+              "redaction_level": settings.redaction_level}
+    if not settings.policy.active:
+        result["warning"] = (
+            "当前为「完整保留」模式（不脱敏）。请只使用测试账号与测试数据；"
+            "分享抓包前先切回「标准」重抓一轮。"
+        )
+    return result
 
 
 @mcp.tool()
@@ -193,6 +239,7 @@ async def list_sessions() -> dict[str, Any]:
 @mcp.tool()
 @audited
 async def analyze_traffic(session_id: str) -> dict[str, Any]:
+    settings = current_settings()
     metadata = store.read_metadata(session_id)
     if metadata is None:
         return {"success": False, "error": "session_not_found", "session_id": session_id}
@@ -200,6 +247,7 @@ async def analyze_traffic(session_id: str) -> dict[str, Any]:
         store.session_path(session_id),
         response_bytes_threshold=settings.noise_response_bytes,
         sample_count_threshold=settings.noise_sample_count,
+        builtin_noise_rules=settings.builtin_noise_rules,
     )
     crypto = detect_crypto(store.session_path(session_id), result)
     # Return a compact summary — the full result (schemas etc.) stays in analysis.json.
@@ -224,7 +272,6 @@ async def analyze_traffic(session_id: str) -> dict[str, Any]:
         "crypto_found": bool(crypto.get("found")),
         "full_result_path": str(store.session_path(session_id) / "analysis.json"),
     }
-
 
 @mcp.tool()
 @audited
@@ -256,13 +303,21 @@ async def generate_mcp_server(
     session_id: str,
     output_dir: str,
     endpoint_ids: list[str] | None = None,
+    include_noise: bool | None = None,
     language: str = "python",
     framework: str = "fastmcp",
 ) -> dict[str, Any]:
     if language != "python" or framework != "fastmcp":
         return {"success": False, "error": "暂未支持，仅支持 python + fastmcp"}
+    settings = current_settings()
     try:
-        return generate(store.session_path(session_id), Path(output_dir), endpoint_ids)
+        return generate(
+            store.session_path(session_id), Path(output_dir), endpoint_ids,
+            include_noise=include_noise,
+            gates=settings.default_value_gates,
+            keep_filters=settings.fetchxml_keep_filters,
+            write_confirm=settings.write_confirm,
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -338,6 +393,67 @@ async def request_capture_confirm_dialog(session_id: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# 设置：读写与设置页入口 —— 让 Agent 也能查/改设置并引导用户打开页面
+# --------------------------------------------------------------------------- #
+@mcp.tool()
+@audited
+async def get_settings() -> dict[str, Any]:
+    """只读：当前生效的设置（含每项来源：默认/环境变量/设置页保存）。
+
+    与设置页面同一份数据。``full`` 为 true 表示处于「完整保留」（不脱敏）模式。
+    """
+    resolved = settings_store.current()
+    return {
+        "success": True,
+        "settings_path": str(resolved.path),
+        "exists": resolved.exists,
+        "level": resolved.level,
+        "full": resolved.is_full,
+        "values": dict(resolved.values),
+        "sources": dict(resolved.sources),
+        "env_overridden": resolved.env_overridden(),
+        "warnings": list(resolved.warnings),
+        "settings_page": "http://127.0.0.1:8422/settings",
+    }
+
+
+@mcp.tool()
+@audited
+async def update_settings(
+    level: str | None = None,
+    values: dict[str, Any] | None = None,
+    acknowledge_full: bool = False,
+) -> dict[str, Any]:
+    """修改设置并立即生效（写入 settings.json）。
+
+    * ``level``：只改脱敏级别，取值 full / standard / strict / custom；
+    * ``values``：逐项修改，键名见 ``get_settings`` 的 values（如
+      ``{"capture.response_body_limit": 0}``）；
+    * 切到 ``full``（完全不脱敏）**必须**传 ``acknowledge_full=true``——
+      该模式会把真实凭据与业务数据原样写入 capture.jsonl，只能用于测试账号与测试数据。
+
+    生效范围：新建的抓包会话立即使用新设置；进行中的会话沿用创建时的快照。
+    """
+    patch: dict[str, Any] = dict(values or {})
+    if level is not None:
+        patch["redaction.level"] = level
+    if not patch:
+        return {"success": False, "error": "no_changes", "message": "level 与 values 至少给一个。"}
+    try:
+        result = settings_api.update(patch, acknowledge_full=acknowledge_full)
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    return {
+        "success": True,
+        "level": result["level"],
+        "full": result["full"],
+        "settings_path": result["path"],
+        "applies_to": result["applies_to"],
+        "warnings": result["warnings"],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 项目（registry）管理工具 —— 仅 IT 管理态；用户态子 MCP 不包含这些能力
 # --------------------------------------------------------------------------- #
 @mcp.tool()
@@ -390,7 +506,13 @@ async def merge_capture(
 @audited
 async def regenerate_server(project_dir: str) -> dict[str, Any]:
     """从 registry 重出 server.py 等文件（旧文件自动留 .bak）。locked 项目拒绝。"""
-    return regenerate(project_dir)
+    settings = current_settings()
+    return regenerate(
+        project_dir,
+        gates=settings.default_value_gates,
+        keep_filters=settings.fetchxml_keep_filters,
+        write_confirm=settings.write_confirm,
+    )
 
 
 @mcp.tool()

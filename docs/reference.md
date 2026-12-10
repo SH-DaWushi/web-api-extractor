@@ -1,4 +1,4 @@
-# 技术参考
+﻿# 技术参考
 
 > **简体中文** | [English](reference.en.md)
 >
@@ -165,10 +165,11 @@ echo '{...}' | python mcp_call.py start_capture -
 
 ---
 
-## 工具清单（21 个）
+## 工具清单（23 个）
 
 | 阶段 | 工具 | 作用 |
 |---|---|---|
+| 设置 | `get_settings` / `update_settings` | 查看 / 修改全部设置（含脱敏级别、体积上限），立即生效 |
 | 探测 | `probe_login` | 判断站点登录方式（SPA 友好，含登录入口探测） |
 | 登录 | `http_login` / `open_browser_login` / `get_login_status` / `confirm_login` / `request_login_confirm_dialog` | 表单登录 / 交互式登录 / 查进度 / **用户确认登录完成** / 系统对话框兜底确认 |
 | 抓包 | `start_capture` / `get_capture_status` / `stop_capture` / `resume_capture` / `confirm_login_ready` / `request_capture_confirm_dialog` | 开始 / 查看 / 结束 / 恢复抓包 / 确认已登录、开始记录 / 同上，改用系统对话框让用户点选 |
@@ -191,7 +192,107 @@ echo '{...}' | python mcp_call.py start_capture -
 - `http_login(url, username, password, login_endpoint=None)`：给了 `login_endpoint` 才按 JSON POST
   登录，否则取首页第一个表单提交。
 - `start_capture(url, auth_state_path=None, session_id=None)`：`session_id` 可由调用方自定。
-- 噪音端点的保留开关 `include_noise` 是 `project.py` 内部函数参数，**MCP 工具层不暴露**。
+- `generate_mcp_server(..., include_noise=None)`：传 `true` 则本次生成包含被标记为噪音的端点
+  （覆盖设置项 `generate.include_noise`）；不传则用设置值。
+- `update_settings(level=None, values=None, acknowledge_full=False)`：`level` 只改脱敏级别，
+  `values` 逐项改（键名见 `get_settings`）；切到 `full` 必须传 `acknowledge_full=true`。
+
+---
+
+## 设置（settings.json 与本地设置页）
+
+改造前所有「安全 vs 可用」的取舍都写死在代码里，改任何一项都要重启服务，而且大部分
+根本改不了。现在它们全部是设置项：默认可配置、可通过本地页面修改、保存即生效。
+
+### 打开设置页
+
+```bash
+# 推荐：服务在跑的时候，直接开这个地址（与 MCP 同端口、同进程）
+#   http://127.0.0.1:8422/settings
+
+# 服务是 stdio 模式 / 没在跑时，单独拉起一个设置页进程（默认 8423）
+python -m webapi_extractor settings
+python -m webapi_extractor settings --no-browser --port 8424
+```
+
+页面只监听 **127.0.0.1**，并且每个请求都校验来源是环回地址、变更请求要求页面下发的
+一次性 token（挡住本机其它网页的跨站提交）。它**不是**对外管理界面——不要用
+`--host 0.0.0.0` 把它暴露到局域网。
+
+### 配置文件与优先级
+
+```
+~/.webapiextractor/settings.json     # schema_version + values
+```
+
+优先级：**settings.json > 环境变量 > 内置默认**。
+
+- 设置页保存过的项以页面为准；
+- **从未保存过的项仍然认环境变量**——升级后既有的环境变量用法不会被打破；
+- 页面对被环境变量提供的项显示「来自环境变量」徽标，保存后即由页面接管；
+- 文件里只写「与默认值不同」的项，升级带来的新默认值不会被旧的整份快照冻住。
+
+### 热生效范围
+
+- **新建的抓包会话**立即使用新设置；
+- **进行中的会话**沿用创建时的快照（不会出现同一次抓包「前半段抹、后半段不抹」）；
+- **分析与生成**在每次调用时读取当前设置。
+
+会话元数据里记录了 `redaction_level` 与 `capture_settings`，事后能说清每份抓包是在
+什么模式下抓的。
+
+### 脱敏级别
+
+| 级别 | 请求体凭据 | Authorization / Cookie | URL query | JSON 响应体 | 适用 |
+|---|---|---|---|---|---|
+| `full` 完整保留 | 不抹 | 不抹 | 不抹 | 不抹 | **测试账号 + 测试数据**下打通功能、分析加密链路 |
+| `standard` 标准（默认） | 抹 | 抹（保留 scheme / Cookie 名） | 不抹 | 不抹 | 日常抓包（= 改造前行为） |
+| `strict` 严格 | 抹 | 抹 | 抹 | 抹 | 要把抓包数据给别人看 |
+| `custom` 自定义 | 逐项开关 | 逐项开关 | 逐项开关 | 逐项开关 | 精细控制 |
+
+无论哪一级，被抹掉的值都会写 `redaction_meta`（`len` / `shape`），所以**密文判定不依赖
+脱敏是否发生**；`full` 模式下同样如此。
+
+> ⚠️ **`full` 模式的代价**：`capture.jsonl` 会原样写入真实账号、密码、token 与业务数据。
+> 切到该级别必须显式勾选确认，且会写审计日志。**只使用测试账号与测试数据**；分享前
+> 切回 `standard` 重抓一轮，或先人工清洗。该模式抓的会话在 `session.json`、
+> `get_capture_status`、`analyze_traffic` 与生成项目的 README 里都会带警告标记。
+
+### 体积与抓包
+
+| 设置项 | 默认 | 说明 |
+|---|---|---|
+| `capture.response_body_limit` | 262144 | 响应体上限（字节）。**0 = 不限制** |
+| `capture.over_limit_behavior` | `drop` | 超限时：`drop` 整条丢弃 / `truncate` 保留前 N 字节 / `store` 完整保留 |
+| `capture.script_save_limit` | 2097152 | 单个 JS/CSS 留存上限。0 = 不限制 |
+| `capture.idle_timeout_seconds` | 300 | 无操作自动暂停 |
+| `capture.max_sessions` | 3 | 并发抓包会话上限 |
+| `probe.timeout_ms` | 15000 | 登录探测超时 |
+
+改造前超限是**整条丢弃**，该端点因此永远拿不到 `response_schema`。现在可以选
+`truncate`（有内容总比没有强）或直接把上限设成 0。若目标站的列表/报表接口总是超限，
+这是首个该调的地方。
+
+### 分析与生成
+
+| 设置项 | 默认 | 说明 |
+|---|---|---|
+| `analysis.noise_response_bytes` | 1048576 | 单端点累计响应体超此值 → 标记待复核 |
+| `analysis.noise_sample_count` | 50 | 单端点采样次数超此值 → 标记待复核 |
+| `analysis.builtin_noise_rules` | true | 内置埋点域名/框架路径规则 |
+| `generate.include_noise` | false | 生成时包含噪音端点（工具参数可单次覆盖） |
+| `generate.default_value_gates` | `strict` | 参数默认值门槛：`strict` / `relaxed` / `off` |
+| `generate.fetchxml_keep_filters` | false | 保留抓包时的 FetchXML 过滤条件 |
+| `generate.write_confirm` | true | 非 GET 工具需要 `confirm=true` |
+
+`default_value_gates` 的三级：
+
+- `strict`（默认，= 改造前）：采样 ≥ 2、值唯一、≤ 24 字符、纯 ASCII、不含逗号、
+  参数名不属于身份/时间类，全部满足才烘默认值；
+- `relaxed`：放开长度/ASCII/逗号/单样本限制，仍排除身份与时间类参数；
+- `off`：稳定值直接烘焙（连身份/时间类也烘）——真实数据会进分发包。
+
+任何一级下，**`***` 占位符都不会被烘成默认值**——那是脱敏标记，不是真实取值。
 
 ---
 
@@ -225,33 +326,42 @@ echo '{...}' | python mcp_call.py start_capture -
 
 ```
 ~/.webapiextractor/
+├─ settings.json           # 用户设置（schema_version + values），见「设置」一节
 ├─ sessions/<id>/          # 每次抓包：capture.jsonl / analysis.json / session.json / scripts/
 ├─ auth_states/<site_key>.json   # 登录态（**明文**，禁止提交/同步/截图），文件名规则见「安全设计」
-└─ audit.log               # 工具调用审计日志
+└─ audit.log               # 工具调用审计日志（含设置变更）
 ```
 
-环境变量的**完整清单以本表为准**；实现见 `webapi_extractor/config.py`（**例外**：
-`WEB_API_EXTRACTOR_PROBE_TIMEOUT` 实现在 `probe.py`，不在 `config.py`）。
+环境变量的**完整清单以本表为准**；实现见 `webapi_extractor/settings.py` 的 `ENV_KEYS`
+（**例外**：`WEB_API_EXTRACTOR_DATA` 决定数据目录，在 `config.py` 读取）。
+
+**优先级：settings.json > 环境变量 > 内置默认。** 页面保存过的项以页面为准；从未保存过的项
+仍认环境变量。
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `WEB_API_EXTRACTOR_DATA` | `~/.webapiextractor` | 数据根目录 |
-| `WEB_API_EXTRACTOR_RESPONSE_LIMIT` | `262144` | 响应体截断上限（字节） |
+| `WEB_API_EXTRACTOR_REDACTION_LEVEL` | `standard` | 脱敏级别：full / standard / strict / custom |
+| `WEB_API_EXTRACTOR_RESPONSE_LIMIT` | `262144` | 响应体上限（字节，0 = 不限制） |
+| `WEB_API_EXTRACTOR_OVER_LIMIT_BEHAVIOR` | `drop` | 超限行为：drop / truncate / store |
 | `WEB_API_EXTRACTOR_IDLE_TIMEOUT` | `300` | 无操作自动暂停（秒） |
 | `WEB_API_EXTRACTOR_MAX_SESSIONS` | `3` | 并发抓包会话上限 |
 | `WEB_API_EXTRACTOR_PROBE_TIMEOUT` | `15000` | 登录探测超时（毫秒） |
 | `WEB_API_EXTRACTOR_NOISE_RESPONSE_BYTES` | `1048576` | 单端点累计响应体超此值 → 标记待复核 |
 | `WEB_API_EXTRACTOR_NOISE_SAMPLE_COUNT` | `50` | 单端点采样次数超此值 → 标记待复核 |
+| `WEB_API_EXTRACTOR_INCLUDE_NOISE` | `false` | 生成时是否包含噪音端点 |
+| `WEB_API_EXTRACTOR_DEFAULT_VALUE_GATES` | `strict` | 默认值门槛：strict / relaxed / off |
 
 ### 数据目录体积与响应上限语义
 
-- **响应上限不是「截断」，是整条丢弃**：`WEB_API_EXTRACTOR_RESPONSE_LIMIT`（默认 256 KB）按
-  **解码后字节数**判定；超限的响应体整条不记录，只留 `size` / `body_truncated` / `body_dropped`
-  元数据。**后果**：该端点拿不到 `response_schema`，生成的工具也就没有结构化响应。
-  需要时调高该变量并重抓一轮。
+- **响应上限的默认行为仍是「整条丢弃」**：`capture.response_body_limit`（默认 256 KB）按
+  **解码后字节数**判定；`drop` 下超限的响应体整条不记录，只留 `size` / `body_truncated` /
+  `body_dropped` 元数据，**后果是该端点拿不到 `response_schema`**。
+  现在可以改用 `truncate`（保留前 N 字节）或把上限设为 `0`（不限制），见「设置」一节。
 - **`capture.jsonl` 只追加，无轮转、无保留期**：静态资源（图片 / JS / CSS）的响应体也照写，
-  长会话会持续增长，需人工清理。脚本类响应另存 `sessions/<id>/scripts/`（每个最多取前 2 MB，
-  加密检测从中提取 PEM 公钥）。
+  长会话会持续增长，需人工清理。把上限设为 0 会让它长得多——这正是「完整保留」模式的代价。
+  脚本类响应另存 `sessions/<id>/scripts/`（默认每个最多取前 2 MB，`capture.script_save_limit`
+  可调，0 = 不限制；加密检测从中提取 PEM 公钥）。
 - **分析是整文件读入内存**：`analyze_traffic` 会把整个 `capture.jsonl` 读进来，超大文件会显著吃内存。
 
 ---
@@ -262,11 +372,15 @@ echo '{...}' | python mcp_call.py start_capture -
   `base64` / `hex` / `plain`）——下游可判明密文而不见值。密文的判定门槛是
   `shape ∈ {base64, hex}` 且 `len >= 128`，**不依赖任何固定长度常量**（不同算法与密钥
   长度会给出不同长度）；
-- **脱敏的覆盖范围（别想当然）**：只有**请求**侧的 JSON 体与表单编码体会被清洗
-  （另外 `authorization` 头保留 scheme、`cookie` 头保留 Cookie 名）。以下**不脱敏**：
-  - **URL 原样记录**——query 里的 token 会留在 `capture.jsonl` 与 `analysis.json` 里；
-  - **响应体完全不脱敏**（原样写入，只做大小判断）；
+- **脱敏是可配置的，默认值与改造前一致**：`standard` 级别下只有**请求**侧的 JSON 体与
+  表单编码体会被清洗（另外 `authorization` 头保留 scheme、`cookie` 头保留 Cookie 名），
+  以下**不脱敏**：
+  - **URL 原样记录**——query 里的 token 会留在 `capture.jsonl` 与 `analysis.json` 里
+    （`strict` 级别才会抹）；
+  - **响应体原样记录**（只做大小判断，`strict` 级别才会抹其中的 JSON 凭据字段）；
   - **非 JSON、非表单编码的请求体不脱敏**（`multipart/form-data`、XML、部分纯文本原样保留）；
+- **`full` 级别完全不脱敏**：此时上面全部「不脱敏」的项再加上请求体与鉴权头，全部原样落盘。
+  该级别必须显式确认才能开启，会话与生成物都带警告标记，详见「设置」一节；
 - **生成的子项目不落明文凭据**：`.env` 留空即可；`login()` 成功后凭据与 token 以
   **DPAPI 加密**持久化（`cred_cache.bin` / `token_cache.bin`，仅同一 Windows 用户可解密；
   **非 Windows 上退化为仅内存**，重启不恢复），401 自动重登录（仅识别到登录接口时）；
@@ -276,9 +390,9 @@ echo '{...}' | python mcp_call.py start_capture -
   （`https://oa.example.com/` → `oa_example_com.json`）。它只应留在本机数据目录
   （`config.py` 会在该目录写入 `*` 规则的 `.gitignore`），**禁止提交、同步、截图或分享**。
   复用它给子项目时，真正被需要的是其中的 Cookie，不是密码；
-- **审计规范**：日志只记脱敏账号与加密策略，永不记密码；
-- **强制核实规则**（步骤 5）：抓包中凭据字段明密文不可区分，禁止假设，必须按四层
-  手段核实后再实现。
+- **审计规范**：日志只记脱敏账号与加密策略，永不记密码；设置变更（含模式切换）也会记一条；
+- **强制核实规则**（步骤 5）：`standard` / `strict` 下抓包中的凭据字段明密文不可区分，禁止假设，
+  必须按四层手段核实后再实现；`full` 下可直接观察，但仍建议核对前端 JS 加密策略。
 
 ---
 
@@ -294,10 +408,12 @@ echo '{...}' | python mcp_call.py start_capture -
 
 ## 生成的子 MCP 自带的能力
 
-- **多域名路由 + 类型化签名**（query/path 样本 → `page: int = 1`）。默认值的门槛共 **6 个**，
-  全部满足才写入：采样 ≥ 2 次、样本值唯一、长度 ≤ 24、纯 ASCII、不含逗号、参数名不属于
-  身份/时间类（user / account / time / date / token / session 等）——目的是杜绝把抓包时的
-  真实用户 ID / 时间戳烘进代码；
+- **多域名路由 + 类型化签名**（query/path 样本 → `page: int = 1`）。默认值门槛默认是
+  **6 个**，全部满足才写入：采样 ≥ 2 次、样本值唯一、长度 ≤ 24、纯 ASCII、不含逗号、
+  参数名不属于身份/时间类（user / account / time / date / token / session 等）——目的是
+  杜绝把抓包时的真实用户 ID / 时间戳烘进代码。可用设置项 `generate.default_value_gates`
+  放宽到 `relaxed`（仍排除身份/时间类）或 `off`（连身份/时间类也用抓包值）。**任何级别下
+  `***` 占位符都不会成为默认值**；
 - **鉴权按实测 scheme 生成**（Basic / Bearer / Cookie 分别处理）；纯 Cookie 站点不会被
   误写成「公开接口」（有回归测试守护）；
 - **登录工具**（**仅当识别到账号密码登录接口时**）：`login()` / `auth_status()`——凭据与
@@ -333,7 +449,7 @@ echo '{...}' | python mcp_call.py start_capture -
 | **文件下载** | 无 `Content-Disposition` / 附件专门处理，下载与普通响应同样对待 | 无相关实现 |
 | **GraphQL 语义** | 当普通 POST 端点处理，不展开 query / mutation | 无相关实现 |
 | **protobuf / 二进制响应** | 不解码（base64 只用于算长度），拿不到结构化字段 | `capture.py`、`analyzer.py` |
-| **大响应拿 Schema** | 超响应上限的响应体**整条丢弃**，该端点没有 `response_schema`（见「数据目录体积与响应上限语义」） | `capture.py` |
+| **大响应拿 Schema** | 默认（`drop`）下超响应上限的响应体**整条丢弃**，该端点没有 `response_schema`。可改用 `capture.over_limit_behavior=truncate` 或上限设 0 来避免（见「设置」一节） | `capture.py` |
 | **纯 Cookie / SSO 站点自动续期** | 没有自动重登录，过期须重新授权（见「续期语义」） | `generator.py`（`if auth_login:`） |
 | **无桌面环境** | 抓包与交互式登录必须弹出真实浏览器窗口，只有登录探测是无头的 | `capture.py`、`auth.py`、`probe.py` |
 | **非 Windows 的加密持久化** | DPAPI 不可用 → 凭据/token 只在内存，重启不恢复（静默降级） | `generator.py` |
@@ -386,17 +502,19 @@ WebAPIExtractor/
 ├─ LICENSE                      # 自拟使用条款（非 SPDX / OSI）
 ├─ .gitignore / .gitattributes  # 忽略运行产物；锁定行尾（*.sh 必须为 LF）
 ├─ .vscode/mcp.json             # 把本服务注册为 stdio MCP（无本机绝对路径）
-├─ tests/                       # pytest 套件（26 个文件）
+├─ tests/                       # pytest 套件（32 个文件）
 └─ webapi_extractor/
-   ├─ __main__.py               # CLI：doctor | serve-http |（默认）stdio
+   ├─ __main__.py               # CLI：doctor | serve-http | settings |（默认）stdio
    ├─ server.py                 # MCP Server 与工具注册
    ├─ auth.py                   # 登录流程（用户确认完成，不自动判定）
    ├─ capture.py                # Playwright/CDP 抓包
+   ├─ settings.py               # 设置项规范 / 校验 / 优先级（文件 > 环境变量 > 默认）
+   ├─ settings_ui.py            # 本地设置页面与 /api/settings
    ├─ analyzer.py               # 参数化 / 噪音标记 / 登录识别
    ├─ crypto_analyzer.py        # 加密检测 + PEM 公钥提取
    ├─ generator.py              # registry 驱动的项目生成
    ├─ project.py                # registry 唯一事实源（diff / merge / export）
-   ├─ redaction.py / bodies.py  # 脱敏（保留形态元数据）/ 请求体解析
+   ├─ redaction.py / bodies.py  # 脱敏（四档分级 + 保留形态元数据）/ 请求体解析
    ├─ dialog.py                 # 系统原生确认对话框（登录与抓包共用一份实现）
    ├─ doctor.py                 # 环境自检
    ├─ domain.py / probe.py / proxy_env.py
@@ -430,4 +548,9 @@ python -m pytest tests -q
     指到临时目录，不碰本机 `~/.webapiextractor`）；
   - 迭代链路（`runbook/06-iterate.md`）、用户态隔离、`locked` 拒绝由
     `tests/test_iterate_chain.py` 覆盖（此前无覆盖，本轮补上）；
+  - 设置层由 `tests/test_settings_store.py`（优先级 / 校验 / 持久化）、
+    `tests/test_settings_ui.py`（页面 API / CSRF / 环源校验 / full 确认）、
+    `tests/test_settings_tools.py`（工具层读写与热生效）覆盖；
+  - 脱敏分级与 body 上限行为由 `tests/test_redaction_levels.py`、
+    `tests/test_body_limits.py` 覆盖（含 full 逐字节原样、strict 只抹值不动结构）；
   - `test_proxy_env.py` 有一条 POSIX-only 用例，在 Windows 上会被 skip（属预期）。

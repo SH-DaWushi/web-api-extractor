@@ -183,10 +183,11 @@ session**, but the driver detects this and re-initializes the session, retrying 
 
 ---
 
-## Tool list (21)
+## Tool list (23)
 
 | Stage | Tools | Purpose |
 |---|---|---|
+| Settings | `get_settings` / `update_settings` | Read / change every setting (redaction level, size limits, …); takes effect immediately |
 | Probe | `probe_login` | Determine how a site authenticates (SPA-friendly, probes for the login entry point) |
 | Login | `http_login` / `open_browser_login` / `get_login_status` / `confirm_login` / `request_login_confirm_dialog` | Form login / interactive login / poll progress / **user confirms login is complete** / system-dialog fallback confirmation |
 | Capture | `start_capture` / `get_capture_status` / `stop_capture` / `resume_capture` / `confirm_login_ready` / `request_capture_confirm_dialog` | Start / inspect / stop / resume capture / confirm logged in and begin recording / same, but let the user answer via a system dialog |
@@ -212,8 +213,113 @@ session**, but the driver detects this and re-initializes the session, retrying 
 - `http_login(url, username, password, login_endpoint=None)`: only when `login_endpoint` is given
   does it log in via JSON POST; otherwise it submits the first form on the landing page.
 - `start_capture(url, auth_state_path=None, session_id=None)`: `session_id` may be chosen by the caller.
-- The `include_noise` switch for keeping noisy endpoints is an internal parameter of
-  `project.py` and is **not exposed at the MCP tool layer**.
+- `generate_mcp_server(..., include_noise=None)`: pass `true` to include noise-marked endpoints in this
+  one run (overriding the `generate.include_noise` setting); omit it to use the setting.
+- `update_settings(level=None, values=None, acknowledge_full=False)`: `level` changes only the
+  redaction level, `values` patches individual keys (see `get_settings`); switching to `full`
+  **requires** `acknowledge_full=true`.
+
+---
+
+## Settings (settings.json and the local settings page)
+
+Every security-versus-usability trade-off used to be hard-coded, and changing any of them meant
+restarting the service. They are now settings: configurable, editable from a local page, and applied
+without a restart.
+
+### Opening the settings page
+
+```bash
+# Recommended: while the service is running, open this address (same port, same process as MCP)
+#   http://127.0.0.1:8422/settings
+
+# stdio mode / service not running: start a standalone settings page (default 8423)
+python -m webapi_extractor settings
+python -m webapi_extractor settings --no-browser --port 8424
+```
+
+The page listens on **127.0.0.1** only, checks that every request comes from a loopback address, and
+requires a per-page token on mutations (blocking cross-site requests from other local web pages). It
+is **not** a remote admin interface — do not expose it with `--host 0.0.0.0`.
+
+### File and precedence
+
+```
+~/.webapiextractor/settings.json     # schema_version + values
+```
+
+Precedence: **settings.json > environment variables > built-in defaults**.
+
+- Keys saved from the page win;
+- Keys never saved still honour environment variables, so existing scripted setups keep working;
+- The page badges every key supplied by an environment variable; saving takes it over;
+- Only keys that differ from the defaults are written, so new defaults shipped by an upgrade are
+  not frozen by an old full-file snapshot.
+
+### When changes apply
+
+- **Newly started capture sessions** use the new settings immediately;
+- **Running sessions** keep the snapshot taken when they were created (a single capture never ends up
+  half-redacted);
+- **Analysis and generation** read the current settings on every call.
+
+Each session records its `redaction_level` and `capture_settings`, so you can always tell in which
+mode a capture was taken.
+
+### Redaction levels
+
+| Level | Request-body secrets | Authorization / Cookie | URL query | JSON response body | Use it for |
+|---|---|---|---|---|---|
+| `full` | kept | kept | kept | kept | **Test account + test data** when you need the real values to make features work |
+| `standard` (default) | masked | masked (scheme / cookie names kept) | kept | kept | Everyday capture (= the previous behaviour) |
+| `strict` | masked | masked | masked | masked | Sharing capture data with someone else |
+| `custom` | per switch | per switch | per switch | per switch | Fine-grained control |
+
+At every level, masked values still produce `redaction_meta` (`len` / `shape`), so **ciphertext
+detection does not depend on whether redaction happened** — including in `full` mode.
+
+> ⚠️ **The cost of `full`**: `capture.jsonl` will contain real accounts, passwords, tokens and
+> business data verbatim. Switching to it requires an explicit acknowledgement and is written to the
+> audit log. **Use test accounts and test data only**; before sharing, switch back to `standard` and
+> capture again, or clean the file by hand. Sessions captured this way are flagged in `session.json`,
+> `get_capture_status`, `analyze_traffic`, and the generated project's README.
+
+### Size and capture
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `capture.response_body_limit` | 262144 | Response body ceiling in bytes. **0 = unlimited** |
+| `capture.over_limit_behavior` | `drop` | Over the ceiling: `drop` discards the body / `truncate` keeps the first N bytes / `store` keeps everything |
+| `capture.script_save_limit` | 2097152 | Per-script retention limit. 0 = unlimited |
+| `capture.idle_timeout_seconds` | 300 | Idle auto-pause |
+| `capture.max_sessions` | 3 | Concurrent capture sessions |
+| `probe.timeout_ms` | 15000 | Login probe timeout |
+
+Previously an over-limit body was **dropped entirely**, so that endpoint never got a
+`response_schema`. You can now choose `truncate` (some content beats none) or set the ceiling to 0.
+If list/report endpoints on your target site always exceed the default, this is the first thing to change.
+
+### Analysis and generation
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `analysis.noise_response_bytes` | 1048576 | Endpoint flagged for review past this cumulative size |
+| `analysis.noise_sample_count` | 50 | Endpoint flagged for review past this sample count |
+| `analysis.builtin_noise_rules` | true | Built-in telemetry-domain / framework-path rules |
+| `generate.include_noise` | false | Include noise endpoints when generating (override per call) |
+| `generate.default_value_gates` | `strict` | Default-value gates: `strict` / `relaxed` / `off` |
+| `generate.fetchxml_keep_filters` | false | Keep the FetchXML filters seen during capture |
+| `generate.write_confirm` | true | Non-GET tools require `confirm=true` |
+
+`default_value_gates` in detail:
+
+- `strict` (default, = the previous behaviour): at least 2 samples, one distinct value, ≤ 24 chars,
+  pure ASCII, no comma, and the parameter is not identity/time-like;
+- `relaxed`: lifts the length/ASCII/comma/single-sample limits, still excludes identity/time params;
+- `off`: bakes stable values as-is, identity/time included — real data ends up in the package.
+
+At every level the **`***` placeholder is never baked into a default** — it is a redaction marker,
+not a real value.
 
 ---
 
@@ -254,30 +360,39 @@ missed in a round are only marked `unseen_since` (**never deleted automatically*
 ```
 
 This table is the **complete and authoritative list** of environment variables; the implementation
-is in `webapi_extractor/config.py` (**exception**: `WEB_API_EXTRACTOR_PROBE_TIMEOUT` is implemented
-in `probe.py`, not `config.py`).
+is in `webapi_extractor/settings.py` (`ENV_KEYS`) — **exception**: `WEB_API_EXTRACTOR_DATA` picks the
+data root and is read in `config.py`.
+
+**Precedence: settings.json > environment variables > built-in defaults.** Keys saved from the
+settings page win; keys never saved still honour environment variables.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `WEB_API_EXTRACTOR_DATA` | `~/.webapiextractor` | Data root directory |
-| `WEB_API_EXTRACTOR_RESPONSE_LIMIT` | `262144` | Response body size limit (bytes) |
+| `WEB_API_EXTRACTOR_REDACTION_LEVEL` | `standard` | Redaction level: full / standard / strict / custom |
+| `WEB_API_EXTRACTOR_RESPONSE_LIMIT` | `262144` | Response body ceiling (bytes, 0 = unlimited) |
+| `WEB_API_EXTRACTOR_OVER_LIMIT_BEHAVIOR` | `drop` | Over-limit behaviour: drop / truncate / store |
 | `WEB_API_EXTRACTOR_IDLE_TIMEOUT` | `300` | Pause after inactivity (seconds) |
 | `WEB_API_EXTRACTOR_MAX_SESSIONS` | `3` | Max concurrent capture sessions |
 | `WEB_API_EXTRACTOR_PROBE_TIMEOUT` | `15000` | Login probe timeout (milliseconds) |
 | `WEB_API_EXTRACTOR_NOISE_RESPONSE_BYTES` | `1048576` | Cumulative response bytes per endpoint above which it is flagged for review |
 | `WEB_API_EXTRACTOR_NOISE_SAMPLE_COUNT` | `50` | Sample count per endpoint above which it is flagged for review |
+| `WEB_API_EXTRACTOR_INCLUDE_NOISE` | `false` | Include noise endpoints when generating |
+| `WEB_API_EXTRACTOR_DEFAULT_VALUE_GATES` | `strict` | Default-value gates: strict / relaxed / off |
 
 ### Data directory size, and what the response limit really means
 
-- **The response limit is not "truncation" — it is an all-or-nothing drop**:
-  `WEB_API_EXTRACTOR_RESPONSE_LIMIT` (default 256 KB) is measured on the **decoded** byte count; an
-  over-limit response body is not recorded at all, leaving only `size` / `body_truncated` /
-  `body_dropped` metadata. **Consequence**: that endpoint gets no `response_schema`, so the generated
-  tool has no structured response. Raise the variable and capture another round when you need it.
+- **The default behaviour of the response limit is still an all-or-nothing drop**:
+  `capture.response_body_limit` (default 256 KB) is measured on the **decoded** byte count; under
+  `drop` an over-limit body is not recorded at all, leaving only `size` / `body_truncated` /
+  `body_dropped` metadata — **the consequence is that this endpoint gets no `response_schema`**.
+  You can now switch to `truncate` (keep the first N bytes) or set the ceiling to `0` (unlimited);
+  see the Settings section.
 - **`capture.jsonl` only appends — no rotation, no retention period**: responses for static assets
-  (images / JS / CSS) are written too, so long sessions keep growing and need manual cleanup. Script
-  responses are additionally saved under `sessions/<id>/scripts/` (first 2 MB each; crypto detection
-  extracts PEM public keys from there).
+  (images / JS / CSS) are written too, so long sessions keep growing and need manual cleanup. Setting
+  the ceiling to 0 makes it grow far faster — that is the price of full preservation. Script
+  responses are additionally saved under `sessions/<id>/scripts/` (first 2 MB each by default;
+  `capture.script_save_limit`, 0 = unlimited; crypto detection extracts PEM public keys from there).
 - **Analysis reads the whole file into memory**: `analyze_traffic` loads the entire `capture.jsonl`,
   so very large files consume significant memory.
 
@@ -290,14 +405,18 @@ in `probe.py`, not `config.py`).
   without seeing the value. The ciphertext test is `shape ∈ {base64, hex}` and `len >= 128`, and
   **does not rely on any fixed length constant** (different algorithms and key sizes produce
   different lengths);
-- **The exact scope of redaction (do not assume)**: only **request**-side JSON bodies and
-  form-encoded bodies are cleaned (and `authorization` keeps its scheme while `cookie` keeps the
-  cookie names). The following are **not redacted**:
+- **Redaction is configurable, and the defaults match the previous behaviour**: at the `standard`
+  level only **request**-side JSON bodies and form-encoded bodies are cleaned (and `authorization`
+  keeps its scheme while `cookie` keeps the cookie names). The following are **not redacted**:
   - **URLs are recorded verbatim** — a token in the query string stays in `capture.jsonl` and
-    `analysis.json`;
-  - **Response bodies are not redacted at all** (written verbatim, only size-checked);
+    `analysis.json` (only the `strict` level masks it);
+  - **Response bodies are recorded verbatim** (only size-checked; only the `strict` level masks
+    credential fields inside JSON bodies);
   - **Request bodies that are neither JSON nor form-encoded are not redacted**
     (`multipart/form-data`, XML, and some plain text are preserved as-is);
+- **The `full` level redacts nothing at all**: everything listed above, plus request bodies and auth
+  headers, lands on disk verbatim. It requires an explicit acknowledgement, and both the session and
+  the generated project carry warnings — see the Settings section;
 - **Generated sub-projects never store plaintext credentials**: leaving `.env` empty is enough;
   after a successful `login()`, credentials and tokens are persisted with **DPAPI encryption**
   (`cred_cache.bin` / `token_cache.bin`, decryptable only by the same Windows user;
@@ -331,11 +450,13 @@ in `probe.py`, not `config.py`).
 
 ## Capabilities of the generated sub-MCP
 
-- **Multi-host routing + typed signatures** (query/path samples → `page: int = 1`). There are **6**
-  default-value gates and all must hold: at least 2 samples, unique sampled values, length ≤ 24,
-  pure ASCII, no commas, and a parameter name that is not identity/time-like
+- **Multi-host routing + typed signatures** (query/path samples → `page: int = 1`). By default there
+  are **6** default-value gates and all must hold: at least 2 samples, unique sampled values,
+  length ≤ 24, pure ASCII, no commas, and a parameter name that is not identity/time-like
   (user / account / time / date / token / session, etc.) — the point being to keep real user IDs and
-  timestamps from the capture out of the code;
+  timestamps from the capture out of the code. The `generate.default_value_gates` setting relaxes this
+  to `relaxed` (still excludes identity/time params) or `off` (bakes identity/time values too). **At
+  every level the `***` placeholder never becomes a default**;
 - **Auth generated from the scheme actually observed** (Basic / Bearer / Cookie handled separately);
   a pure-Cookie site is never misreported as a "public endpoint" (guarded by a regression test);
 - **Login tools** (**only when an account/password login endpoint is recognized**):
@@ -377,7 +498,7 @@ when you hit one, use a different approach.
 | **File download** | No `Content-Disposition` / attachment handling; downloads are treated like ordinary responses | No implementation |
 | **GraphQL semantics** | Treated as an ordinary POST endpoint; queries / mutations are not expanded | No implementation |
 | **protobuf / binary responses** | Not decoded (base64 is used only to compute length), so no structured fields | `capture.py`, `analyzer.py` |
-| **Schemas for large responses** | A response over the size limit is **dropped entirely**; that endpoint has no `response_schema` (see "Data directory size…") | `capture.py` |
+| **Schemas for large responses** | By default (`drop`) a response over the ceiling is **dropped entirely**; that endpoint has no `response_schema`. Switch `capture.over_limit_behavior` to `truncate` or set the ceiling to 0 to avoid it (see Settings) | `capture.py` |
 | **Automatic renewal for pure-Cookie / SSO sites** | No automatic re-login; expiry requires re-authorizing (see "Renewal semantics") | `generator.py` (`if auth_login:`) |
 | **Machines without a desktop** | Capture and interactive login must open a real browser window; only login probing is headless | `capture.py`, `auth.py`, `probe.py` |
 | **Encrypted persistence on non-Windows** | DPAPI is unavailable → credentials/tokens stay in memory and do not survive a restart (a silent degradation) | `generator.py` |
@@ -434,17 +555,19 @@ web-api-extractor/
 ├─ LICENSE                      # Custom terms of use (not SPDX / OSI)
 ├─ .gitignore / .gitattributes  # Ignore runtime artifacts; pin line endings (*.sh must be LF)
 ├─ .vscode/mcp.json             # Registers this server as a stdio MCP server (no absolute local paths)
-├─ tests/                       # pytest suite (26 files)
+├─ tests/                       # pytest suite (32 files)
 └─ webapi_extractor/
-   ├─ __main__.py               # CLI: doctor | serve-http | (default) stdio
+   ├─ __main__.py               # CLI: doctor | serve-http | settings | (default) stdio
    ├─ server.py                 # MCP server and tool registration
    ├─ auth.py                   # Login flows (user-confirmed completion, never automatic)
    ├─ capture.py                # Playwright/CDP capture
+   ├─ settings.py               # Setting spec / validation / precedence (file > env > default)
+   ├─ settings_ui.py            # Local settings page and /api/settings
    ├─ analyzer.py               # Parameterization / noise tagging / login detection
    ├─ crypto_analyzer.py        # Encryption detection + PEM public-key extraction
    ├─ generator.py              # Registry-driven project generation
    ├─ project.py                # Registry single source of truth (diff / merge / export)
-   ├─ redaction.py / bodies.py  # Redaction (preserving shape metadata) / request body parsing
+   ├─ redaction.py / bodies.py  # Redaction (four levels, shape metadata kept) / request body parsing
    ├─ dialog.py                 # Native OS confirmation dialog (shared by login and capture)
    ├─ doctor.py                 # Environment self-check
    ├─ domain.py / probe.py / proxy_env.py
@@ -480,4 +603,9 @@ Three things to note:
     local `~/.webapiextractor` is untouched);
   - the iteration chain (`runbook/06-iterate.md`), user-mode isolation, and `locked` rejection are
     covered by `tests/test_iterate_chain.py` (previously uncovered; added in this round);
+  - the settings layer is covered by `tests/test_settings_store.py` (precedence / validation /
+    persistence), `tests/test_settings_ui.py` (page API / CSRF / origin checks / full-mode
+    acknowledgement) and `tests/test_settings_tools.py` (tool-layer read-write and hot reload);
+  - redaction levels and body-limit behaviour are covered by `tests/test_redaction_levels.py` and
+    `tests/test_body_limits.py` (including byte-exact `full` mode, and `strict` masking values only);
   - `test_proxy_env.py` has one POSIX-only case that is skipped on Windows (expected).

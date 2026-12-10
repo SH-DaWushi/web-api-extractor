@@ -18,8 +18,11 @@
     python start_server.py            # 启动（已在跑则跳过）
     python start_server.py --stop     # 停止
     python start_server.py --status   # 查看状态
+    python start_server.py --open-settings   # 启动后顺便打开设置页
 
     python start_server.py --port 8423    # 换端口
+
+设置页与 MCP 同端口：服务起来后访问 ``http://127.0.0.1:<port>/settings``。
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -55,6 +59,20 @@ def _python() -> Path:
 
 def _probe_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/mcp"
+
+
+def settings_url(port: int = 8422) -> str:
+    """设置页地址（与 MCP 同端口、同进程，见 settings_ui.py）。"""
+    return f"http://127.0.0.1:{port}/settings"
+
+
+def open_settings(port: int = 8422) -> None:
+    url = settings_url(port)
+    print(f"设置页面：{url}")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        print("（无法自动打开浏览器，请手动访问上面的地址）")
 
 
 def alive(port: int = 8422) -> bool:
@@ -174,19 +192,36 @@ def start(port: int = 8422, wait: int = 30) -> int:
     return 1
 
 
+def _settings_open_on_start() -> bool:
+    """读取设置项 ui.open_on_start（读不到就当 false，不该因为配置问题起不来服务）。"""
+    try:
+        sys.path.insert(0, str(ROOT))
+        from webapi_extractor.settings import SettingsStore
+
+        return bool(SettingsStore(Path.home() / ".webapiextractor").current()
+                    .values.get("ui.open_on_start", False))
+    except Exception:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8422, help="监听端口（默认 8422）")
     ap.add_argument("--stop", action="store_true", help="停止服务")
     ap.add_argument("--status", action="store_true", help="查看状态")
+    ap.add_argument("--open-settings", action="store_true",
+                    help="启动（或已运行时）打开设置页面")
     args = ap.parse_args()
 
     if args.stop:
         return stop(args.port)
     if args.status:
         return status(args.port)
-    return start(args.port)
+    code = start(args.port)
+    if code == 0 and (args.open_settings or _settings_open_on_start()):
+        open_settings(args.port)
+    return code
 
 
 if __name__ == "__main__":
