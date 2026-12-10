@@ -244,3 +244,22 @@ class TestPersistence:
         fresh.import_payload(payload)
         assert fresh.current().values["capture.response_body_limit"] == 0
         assert fresh.current().values["generate.default_value_gates"] == "relaxed"
+
+    def test_export_only_contains_saved_keys(self, store: SettingsStore):
+        """导出的是「存过的项」，不是展开后的生效值。
+
+        否则导入到另一台机器时，级别预设展开出的细项会被当成用户显式选择写进文件。
+        """
+        store.save_partial({"redaction.level": "strict"})
+        exported = store.export_payload()["values"]
+        assert exported == {"redaction.level": "strict"}, exported
+
+    def test_import_does_not_freeze_level_preset(self, store: SettingsStore):
+        store.save_partial({"redaction.level": "full"})
+        payload = store.export_payload()
+        fresh = SettingsStore(store.data_root / "other2", environ={})
+        fresh.import_payload(payload)
+        fresh.save_partial({"redaction.level": "standard"})
+        # 切回 standard 后细项应回到 standard 预设，而不是残留 full 的「全 false」
+        assert fresh.current().values["redaction.request_secrets"] is True
+        assert fresh.current().values["redaction.auth_header"] is True

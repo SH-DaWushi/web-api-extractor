@@ -622,9 +622,8 @@ class SettingsStore:
                 warnings.append(f"settings.json 的 {key} 无效，已回退：{exc}")
                 continue
             sources[key] = "file"
+        # 级别不是 custom 时，细项以预设为准（materialize 负责）；是 custom 时就保留文件里的细项。
         values = materialize(values)
-        if values["redaction.level"] == "custom":
-            pass  # custom 下细项以文件值为准，materialize 不会覆盖
         return Resolved(values=values, sources=sources, warnings=warnings,
                         path=self.path, exists=self.path.exists())
 
@@ -638,13 +637,17 @@ class SettingsStore:
 
     # -- 写入 ------------------------------------------------------------- #
     def save(self, values: Mapping[str, Any]) -> Resolved:
-        """校验并落盘。整份写入——保存后页面即为唯一事实源。
+        """校验并落盘。保存后页面即为唯一事实源。
 
-        只写入**与内置默认值不同**的项：默认项不该在文件里占位，否则一次保存就会
-        把该键未来的默认值变更（升级带来）永久固定在旧值上。
+        只写入**调用方显式给了、且与内置默认值不同**的项：
+        - 默认项不该在文件里占位，否则一次保存就会把该键未来的默认值变更（升级带来）
+          永久固定在旧值上；
+        - 级别预设展开出的细项（如 ``strict`` 展开出的 url_query）不该落盘，否则
+          用户在「自定义」里看到的就不是自己的选择，而是上一次级别留下的残留。
         """
-        data = validate(values)
-        stored = {k: v for k, v in data.items() if v != _default_of(k)}
+        data = validate(values)                       # 校验 + 越界/类型检查
+        explicit = {k: data[k] for k in values if k in SPEC}
+        stored = {k: v for k, v in explicit.items() if v != _default_of(k)}
         self._write(stored)
         self.invalidate()
         return self.current()
@@ -686,7 +689,14 @@ class SettingsStore:
 
     # -- 导出 / 导入 ------------------------------------------------------- #
     def export_payload(self) -> dict[str, Any]:
-        return {"schema_version": SCHEMA_VERSION, "values": dict(self.current().values)}
+        """导出**文件里实际存过的项**，而不是展开后的生效值。
+
+        级别不是 custom 时，细项由预设决定；若把展开值导出，导入到另一台机器后
+        这些细项会被当成「用户显式设置过」写进文件——切到 custom 时看到的就不再是
+        用户自己的选择，而是上一次级别带来的残留。
+        """
+        stored = self._read_file()
+        return {"schema_version": SCHEMA_VERSION, "values": stored}
 
     def import_payload(self, payload: Mapping[str, Any]) -> Resolved:
         if not isinstance(payload, Mapping):
