@@ -19,8 +19,10 @@ from typing import Any
 from .analyzer import is_credential_cookie
 from .project import (
     init_project,
+    load_project,
     load_registry,
     merge_registry,
+    project_exists,
     session_to_registry_entries,
     set_auth_login,
 )
@@ -578,6 +580,25 @@ RUNTIME_TOKEN = ""
 TOKEN_CACHE = _HERE / "token_cache.bin"
 CRED_CACHE = _HERE / "cred_cache.bin"
 
+# 401 自动重登录后，是否允许**再次发送同一个请求**。
+#
+# GET/HEAD/OPTIONS 天生幂等，重发无副作用，始终允许；POST 按 HTTP 语义是非幂等的，
+# 但实践里绝大多数 POST 查询型接口（表单查询、GraphQL 读操作）重发无害，且不给重试会
+# 让「登录态过期」表现为莫名其妙的失败——因此 POST 默认也重试。
+#
+# PUT 与 DELETE **默认不重试**：它们才是真正会造成重复写入的（重复扣款、重复建单）。
+# 一次超时/网关抖动导致的重发就可能让业务侧留下两条记录，而这种错误不会报错，
+# 只会出现在对账里。需要的话用 __PREFIX___RETRY_UNSAFE_METHODS=true 打开。
+_RETRY_UNSAFE_METHODS = os.environ.get(
+    "__PREFIX___RETRY_UNSAFE_METHODS", "false").strip().lower() in ("1", "true", "yes", "on")
+_NEVER_RETRY = frozenset() if _RETRY_UNSAFE_METHODS else frozenset({"PUT", "DELETE", "PATCH"})
+
+
+def _may_auto_retry(method: str) -> bool:
+    """该方法的请求在 401 重登录后是否可以自动重发。"""
+    return str(method or "GET").upper() not in _NEVER_RETRY
+
+
 mcp = FastMCP("__SITE__")
 __AUTH_BLOCK__
 _AUTH_LOGIN_CFG = __AUTH_LOGIN__
@@ -701,6 +722,10 @@ async def _request(host: str, method: str, path: str, *, params: dict | None = N
         body_kwargs: dict = {"data": _clean(form_body)}
     else:
         body_kwargs = {"json": json_body}
+    # 把「发什么」打包成一个整体。原先重试分支是一个个字段手抄的，抄漏了 form_body，
+    # 于是表单接口在 401 重登后的重试变成**空 body POST**——服务端不报错，却返回
+    # 「查询全部」这类默认结果。改成整体透传后，新增参数不会再有同样的漏抄风险。
+    call_kwargs = {"params": params, "json_body": json_body, "form_body": form_body}
     try:
         async with httpx.AsyncClient(base_url=HOSTS[host], timeout=TIMEOUT) as client:
             resp = await client.request(method, path, params=_clean(params),
@@ -712,23 +737,27 @@ async def _request(host: str, method: str, path: str, *, params: dict | None = N
         # S-3: 自动重认证——有登录配置且凭据可用（.env 或加密缓存）时，
         # 重新登录并重试一次；仍失败才报错。
         _do_login_fn = globals().get("_do_login")
-        if not _retried_auth and _do_login_fn is not None:
+        if not _retried_auth and _do_login_fn is not None and _may_auto_retry(method):
             creds = _cached_credentials()
             if creds:
                 _log_error(f"{method} {host}{path} HTTP {resp.status_code}: auto re-login")
                 result = await _do_login_fn(creds[0], creds[1])
                 if result.get("success"):
-                    return await _request(host, method, path, params=params,
-                                          json_body=json_body, _retried_auth=True)
+                    return await _request(host, method, path, _retried_auth=True,
+                                          **call_kwargs)
         _log_error(f"{method} {host}{path} auth: HTTP {resp.status_code}")
         hint = ""
         if _AUTH_LOGIN_CFG:
             hint = " 可调用 login(account=..., password=...) 登录；或在 .env 配置凭据。"
+        retry_hint = ""
+        if not _may_auto_retry(method):
+            retry_hint = (f" 这是 {method} 请求，为避免重复提交未自动重试；"
+                          f"登录后请再次调用本工具。")
         raise RuntimeError(
             f"HTTP {resp.status_code}：鉴权失败（自动重登录未成功或不可用）。"
             f"请检查 .env 中的 __PREFIX___TOKEN"
             + (" 与 __PREFIX___BASIC_PASSWORD_* 口令配置。" if any(s == "Basic" for s in AUTH_SCHEME.values()) else " 配置。")
-            + hint)
+            + hint + retry_hint)
     if resp.status_code >= 400:
         _log_error(f"{method} {host}{path} HTTP {resp.status_code}")
     resp.raise_for_status()
@@ -819,8 +848,14 @@ def render_server(
         req += "cryptography>=42\n"
     files["requirements.txt"] = req
     env_lines = [f"# {site_name} MCP 配置。复制为 .env 后填写。",
-                 f"# 请求超时（秒）",
-                 f"{prefix}_TIMEOUT=30"]
+                 "# 请求超时（秒）",
+                 f"{prefix}_TIMEOUT=30",
+                 "",
+                 "# 登录态过期（401）后自动重登录，并重发本次请求。",
+                 "# 默认只重发 GET/HEAD/OPTIONS/POST；PUT/DELETE/PATCH 不重发——",
+                 "# 重复提交会造成重复写入（重复扣款、重复建单），且不会报错。",
+                 "# 确认目标接口是幂等的，才把下面打开：",
+                 f"{prefix}_RETRY_UNSAFE_METHODS=false"]
 
     # Cookie 鉴权：按 host 给出该站实际观测到的凭据 Cookie 名，并说明填法
     cookie_hosts = {h: [n for n in ((info or {}).get("cookie_names") or [])
@@ -1005,6 +1040,37 @@ def regenerate(
 # --------------------------------------------------------------------------- #
 # Legacy single-shot generation (generate_mcp_server compatibility)
 # --------------------------------------------------------------------------- #
+def _site_name_from_analysis(session_id: str, analysis: dict) -> str:
+    """推导项目名（同时决定生成的 `.env` 前缀 `__PREFIX__`）。
+
+    优先用抓包里出现最多的域名（``api.example.com`` → ``api-example-com``）。
+    改造前是从 ``session_id`` 里切出来的，而同站点的多轮抓包 session_id 各不相同
+    （时间戳 + 随机后缀），于是**同一站点每次生成会得到不同的前缀**，用户 `.env` 里
+    配好的凭据就失效了。域名推导对同一站点是稳定的。
+
+    退化顺序：域名 → session_id 片段 → ``"site"``。
+    """
+    hosts: dict[str, int] = {}
+    for endpoint in analysis.get("endpoints", []) or []:
+        host = endpoint.get("host") or ""
+        if host:
+            hosts[host] = hosts.get(host, 0) + 1
+    if hosts:
+        primary = max(hosts, key=hosts.get)
+        name = re.sub(r"[^a-z0-9]+", "-", primary.lower()).strip("-")
+        if name:
+            return name
+    # 退化：session_id 形如 20260101_000000_<host>_<hex>。去掉开头的日期时间戳与末尾的
+    # 随机后缀，只留中间那段——否则每次生成的前缀都不一样，用户 .env 里的凭据又会失效。
+    parts = session_id.split("_")
+    if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+        parts = parts[2:]
+    if len(parts) >= 2:
+        parts = parts[:-1]          # 去掉随机后缀
+    name = re.sub(r"[^a-z0-9]+", "-", "_".join(parts).lower()).strip("-")
+    return name or "site"
+
+
 def generate(
     session_dir: Path,
     output_dir: Path,
@@ -1013,20 +1079,59 @@ def generate(
     gates: str = "strict",
     keep_filters: bool = False,
     write_confirm: bool = True,
+    overwrite: bool = False,
 ) -> dict:
     """One-shot: analysis.json → fresh project → rendered files.
 
     ``include_noise`` 为 None 时取设置项 ``generate.include_noise`` 的值；
     显式传 True/False 则单次覆盖（MCP 工具层就是靠这个把开关暴露出去的）。
+
+    ``overwrite=False``（默认）时**拒绝**在已有项目上生成，返回 ``project_exists``。
+    这一版之前的实现会直接 ``init_project()``：覆写 ``project.json``（locked 抹成 False、
+    registry_version 归 0）并重建空 registry —— 既存端点、人工写的说明与锁定状态
+    全部静默丢失。增量更新请用 ``merge_capture``；确实要重建时显式传 ``overwrite=True``，
+    届时仍会拒绝 ``locked`` 的项目。
     """
+    output_dir = Path(output_dir)
+    session_dir = Path(session_dir)
     if include_noise is None:
         from .settings import SettingsStore
         include_noise = bool(
-            SettingsStore(Path(session_dir).parent.parent).current().values.get(
+            SettingsStore(session_dir.parent.parent).current().values.get(
                 "generate.include_noise", False)
         )
-    analysis = json.loads((Path(session_dir) / "analysis.json").read_text(encoding="utf-8"))
-    session_id = Path(session_dir).name
+    analysis = json.loads((session_dir / "analysis.json").read_text(encoding="utf-8"))
+    session_id = session_dir.name
+
+    # 覆盖保护：必须在**任何写入之前**判断，否则就已经把旧项目毁掉了。
+    if project_exists(output_dir):
+        if not overwrite:
+            existing = {}
+            try:
+                existing = load_project(output_dir)
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
+            return {
+                "success": False,
+                "error": "project_exists",
+                "output_dir": str(output_dir),
+                "existing_site_name": existing.get("site_name"),
+                "existing_registry_version": existing.get("registry_version"),
+                "existing_locked": bool(existing.get("locked")),
+                "message": (
+                    "目标目录已是一个项目，已拒绝生成（避免覆盖已有端点与人工编辑）。"
+                    "请二选一：改用 merge_capture 增量更新；或换一个空目录；"
+                    "确实要重建则显式传 overwrite=true。"
+                ),
+            }
+        if load_project(output_dir).get("locked"):
+            return {
+                "success": False,
+                "error": "project_locked",
+                "output_dir": str(output_dir),
+                "message": "project.json 标记为 locked，拒绝覆盖。解锁需人工修改 project.json。",
+            }
+
     entries, hosts = session_to_registry_entries(analysis, session_id, include_noise=include_noise)
     if endpoint_ids is not None:
         by_id = {f"ep_{i + 1:03d}": e for i, e in enumerate(entries)}
@@ -1034,8 +1139,8 @@ def generate(
         if missing:
             raise ValueError(f"Unknown endpoint_ids: {', '.join(sorted(missing))}")
         entries = [by_id[i] for i in endpoint_ids]
-    site_name = re.sub(r"[^a-z0-9-]+", "", session_id.split("_", 2)[-1].split(".")[0].lower()) or "site"
-    init_project(output_dir, site_name)
+    site_name = _site_name_from_analysis(session_id, analysis)
+    init_project(output_dir, site_name, exist_ok=overwrite)
     set_auth_login(output_dir, analysis.get("auth_login"))
     result = merge_registry(output_dir, entries, hosts, session_id)
     if not result.get("success"):

@@ -1,4 +1,4 @@
-﻿# 技术参考
+# 技术参考
 
 > **简体中文** | [English](reference.en.md)
 >
@@ -192,8 +192,10 @@ echo '{...}' | python mcp_call.py start_capture -
 - `http_login(url, username, password, login_endpoint=None)`：给了 `login_endpoint` 才按 JSON POST
   登录，否则取首页第一个表单提交。
 - `start_capture(url, auth_state_path=None, session_id=None)`：`session_id` 可由调用方自定。
-- `generate_mcp_server(..., include_noise=None)`：传 `true` 则本次生成包含被标记为噪音的端点
-  （覆盖设置项 `generate.include_noise`）；不传则用设置值。
+- `generate_mcp_server(..., include_noise=None, overwrite=False)`：传 `true` 则本次生成包含被标记为
+  噪音的端点（覆盖设置项 `generate.include_noise`）；不传则用设置值。
+  **默认拒绝覆盖已有项目**（返回 `project_exists`）——增量更新请走 `merge_capture`，
+  确实要整份重建才传 `overwrite=true`（仍会拒绝 `locked` 的项目）。
 - `update_settings(level=None, values=None, acknowledge_full=False)`：`level` 只改脱敏级别，
   `values` 逐项改（键名见 `get_settings`）；切到 `full` 必须传 `acknowledge_full=true`。
 
@@ -502,7 +504,7 @@ WebAPIExtractor/
 ├─ LICENSE                      # 自拟使用条款（非 SPDX / OSI）
 ├─ .gitignore / .gitattributes  # 忽略运行产物；锁定行尾（*.sh 必须为 LF）
 ├─ .vscode/mcp.json             # 把本服务注册为 stdio MCP（无本机绝对路径）
-├─ tests/                       # pytest 套件（32 个文件）
+├─ tests/                       # pytest 套件（35 个文件）
 └─ webapi_extractor/
    ├─ __main__.py               # CLI：doctor | serve-http | settings |（默认）stdio
    ├─ server.py                 # MCP Server 与工具注册

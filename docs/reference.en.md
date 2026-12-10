@@ -213,8 +213,11 @@ session**, but the driver detects this and re-initializes the session, retrying 
 - `http_login(url, username, password, login_endpoint=None)`: only when `login_endpoint` is given
   does it log in via JSON POST; otherwise it submits the first form on the landing page.
 - `start_capture(url, auth_state_path=None, session_id=None)`: `session_id` may be chosen by the caller.
-- `generate_mcp_server(..., include_noise=None)`: pass `true` to include noise-marked endpoints in this
-  one run (overriding the `generate.include_noise` setting); omit it to use the setting.
+- `generate_mcp_server(..., include_noise=None, overwrite=False)`: pass `true` to include
+  noise-marked endpoints in this one run (overriding the `generate.include_noise` setting); omit it
+  to use the setting. It **refuses to overwrite an existing project by default** (returns
+  `project_exists`) — update incrementally with `merge_capture`; pass `overwrite=true` only to
+  rebuild from scratch (a `locked` project is still refused).
 - `update_settings(level=None, values=None, acknowledge_full=False)`: `level` changes only the
   redaction level, `values` patches individual keys (see `get_settings`); switching to `full`
   **requires** `acknowledge_full=true`.
@@ -555,7 +558,7 @@ web-api-extractor/
 ├─ LICENSE                      # Custom terms of use (not SPDX / OSI)
 ├─ .gitignore / .gitattributes  # Ignore runtime artifacts; pin line endings (*.sh must be LF)
 ├─ .vscode/mcp.json             # Registers this server as a stdio MCP server (no absolute local paths)
-├─ tests/                       # pytest suite (32 files)
+├─ tests/                       # pytest suite (35 files)
 └─ webapi_extractor/
    ├─ __main__.py               # CLI: doctor | serve-http | settings | (default) stdio
    ├─ server.py                 # MCP server and tool registration

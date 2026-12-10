@@ -636,32 +636,67 @@ class SettingsStore:
         self._cache = None
 
     # -- 写入 ------------------------------------------------------------- #
+    # 存储层只做两件事：校验给定值、把给定值写盘。**「该存哪些键」的判断不在这一层**——
+    # 之前把它放进 save() 里，导致 save_partial() 传入的「文件原内容 + 补丁」又被按
+    # 「调用方显式给了哪些键」过滤了一遍，于是连续保存两次时第一次写的键全部丢失
+    # （改一个上限就把脱敏级别打回默认）。判断分散在两处，各自都自洽，叠起来才是错的。
     def save(self, values: Mapping[str, Any]) -> Resolved:
-        """校验并落盘。保存后页面即为唯一事实源。
+        """保存**由调用方决定的完整键集**。未出现在 ``values`` 里的键会被移除。
 
-        只写入**调用方显式给了、且与内置默认值不同**的项：
-        - 默认项不该在文件里占位，否则一次保存就会把该键未来的默认值变更（升级带来）
-          永久固定在旧值上；
-        - 级别预设展开出的细项（如 ``strict`` 展开出的 url_query）不该落盘，否则
-          用户在「自定义」里看到的就不是自己的选择，而是上一次级别留下的残留。
+        需要「只改几项、其余不动」请用 ``save_partial()``。
+        ``values`` 应当只含想落盘的键：默认值不必写，级别预设展开出的细项也不必写
+        （见 ``_explicit_to_store()``）。
         """
-        data = validate(values)                       # 校验 + 越界/类型检查
-        explicit = {k: data[k] for k in values if k in SPEC}
-        stored = {k: v for k, v in explicit.items() if v != _default_of(k)}
+        return self._commit(values)
+
+    def save_partial(self, patch: Mapping[str, Any]) -> Resolved:
+        """只改传入的项，其余**保持文件里原有的内容**。
+
+        未提到的键不写进文件——这样「页面改了一项」不会把其它项的环境变量压成文件值
+        （否则用户只调了个上限，却把别人的 ``WEB_API_EXTRACTOR_MAX_SESSIONS`` 静默失效）。
+
+        预设展开出的细项（如 ``strict`` 里的 url_query）**不进存储**：它们由级别推导，
+        写进去会变成下一次「自定义」里的残留。
+        """
+        stored = dict(self._read_file())
+        for key, value in self._explicit_to_store(patch).items():
+            stored[key] = value
+        # 补丁把某个键改回**内置默认值** → 从文件里移除，不留一条 == 默认值的记录
+        # （否则升级带来的新默认值会被这条旧记录永久盖住）。
+        # 判断依据是「补丁里的值」，不是 stored 里的旧值。
+        for key in patch:
+            if key in SPEC and coerce(key, patch[key]) == _default_of(key):
+                stored.pop(key, None)
+        return self._commit(stored)
+
+    def _explicit_to_store(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """把一次补丁收敛成「值得落盘」的键值对。
+
+        规则：只保留调用方显式给了、且值不等于内置默认值的项——默认值不必写。
+        级别预设展开出的细项在这里被剔除。
+
+        关键：**逐键用 ``coerce()`` 校验，不经过 ``validate()``**。``validate()`` 会调用
+        ``materialize()``，而那一步按补丁里的 ``redaction.level``（缺省时就是默认的
+        ``standard``）覆盖所有细项——于是单独保存 `request_tokens=False` 时，它会被
+        standard 预设的 `True` 覆盖掉，用户的选择凭空消失。
+        """
+        out: dict[str, Any] = {}
+        for key, raw in patch.items():
+            if key not in SPEC:
+                raise ValueError(f"未知设置项：{key}")
+            value = coerce(key, raw)
+            if value != _default_of(key):
+                out[key] = value
+        return out
+
+    def _commit(self, values: Mapping[str, Any]) -> Resolved:
+        """校验并原子写盘。``values`` 即最终要落盘的完整键集。"""
+        data = validate(values)
+        # 只落盘已知键；未知键已在 validate 里被拒绝
+        stored = {k: data[k] for k in values if k in SPEC}
         self._write(stored)
         self.invalidate()
         return self.current()
-
-    def save_partial(self, patch: Mapping[str, Any]) -> Resolved:
-        """只改传入的项，其余保持当前生效值。
-
-        未提到的键**不**记录到文件里 —— 这样「页面改了一项」不会把其它项的环境变量
-        一并压成文件值（否则用户在页面上只调了个上限，却把别人的
-        ``WEB_API_EXTRACTOR_MAX_SESSIONS`` 静默失效）。
-        """
-        merged = dict(self._read_file())
-        merged.update(patch)
-        return self.save(merged)
 
     def _write(self, values: Mapping[str, Any]) -> None:
         self.data_root.mkdir(parents=True, exist_ok=True)
