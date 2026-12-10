@@ -1,0 +1,9 @@
+# 开发 / 测试依赖。运行依赖由 requirements.txt 带进来，这里只补测试工具。
+#
+# 改造前测试依赖与运行依赖混在 requirements.txt 里，导致两件事：
+#   * 使用者按 README 装运行环境时被顺手装上 pytest；
+#   * `pip install -e .` 只装 pyproject 的 dependencies，拿不到测试工具，
+#     于是 `asyncio_mode=auto` 被静默忽略 —— 异步用例全部失败且原因不直观。
+-r requirements.txt
+pytest==9.2.0
+pytest-asyncio==1.5.0

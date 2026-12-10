@@ -59,6 +59,7 @@ class CaptureSession:
         policy: RedactionPolicy | None = None,
         over_limit_behavior: str = "drop",
         script_save_limit: int = 2 * 1024 * 1024,
+        max_queue_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.session_id = session_id
         self.url = url
@@ -101,6 +102,14 @@ class CaptureSession:
         self.login_task: asyncio.Task[Any] | None = None
         self.stop_lock = asyncio.Lock()
         self.script_bytes = 0
+        # 启动阶段与清理原因：失败时能说清「卡在哪一步」「是否已清理」。
+        self.startup_phase: str = "init"
+        self.cleanup_reason: str | None = None
+        # 队列内存预算与丢弃计数（超预算时丢最旧的事件）。
+        self.max_queue_bytes = max_queue_bytes
+        self.queued_bytes = 0
+        self.dropped_events = 0
+        self.stored_bytes = 0
 
     @property
     def directory(self) -> Path:
@@ -111,6 +120,13 @@ class CaptureSession:
         return self.directory / "capture.jsonl"
 
     async def start(self) -> None:
+        """打开浏览器并导航到目标页。
+
+        任何一个环节失败都必须**收拾干净再抛**：改造前这是一条直线，只要
+        ``launch`` / ``new_context`` / ``goto`` 中途抛异常，已经起的三个后台任务
+        （writer / idle / login）与 playwright 驱动进程就会残留——下一次抓包时
+        你会看到多出来的 Chromium、停不掉的会话，而日志里只有一个原始的 Playwright 错误。
+        """
         from playwright.async_api import async_playwright
 
         if self.auth_state_path and Path(self.auth_state_path).exists():
@@ -120,23 +136,84 @@ class CaptureSession:
             self.status = "authenticating"
             self.auth_ready = False
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.writer_task = asyncio.create_task(self._writer())
-        self.idle_task = asyncio.create_task(self._idle_monitor())
-        if not self.auth_ready:
-            self.login_task = asyncio.create_task(self._login_monitor())
-        self.playwright = await async_playwright().start()
-        state = self.auth_state_path if self.auth_state_path and Path(self.auth_state_path).exists() else None
-        self.browser = await self.playwright.chromium.launch(headless=False)
-        # Issue #14: 不再向目标页面注入任何脚本（原页内控制条已移除）。
-        # 减少侵入、避免被目标站检测，也让 CSP/iframe 场景不再有失效面。
-        self.context = await self.browser.new_context(storage_state=state)
-        # Issue #13: 用户直接关闭浏览器时自动收尾。
-        # 此前无此监听——会话会卡在 capturing、元数据不落盘、list_sessions 看不到它。
-        self.browser.on("disconnected", lambda *_: asyncio.create_task(self._on_browser_closed()))
-        self.context.on("page", lambda page: asyncio.create_task(self.attach_page(page)))
-        page = await self.context.new_page()
-        await self.attach_page(page)
-        await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+        # 记下卡在哪一步，便于排错时区分「浏览器没起来」与「目标站点打不开」。
+        self.startup_phase = "writer"
+        try:
+            self.writer_task = asyncio.create_task(self._writer())
+            self.idle_task = asyncio.create_task(self._idle_monitor())
+            if not self.auth_ready:
+                self.login_task = asyncio.create_task(self._login_monitor())
+            self.startup_phase = "playwright"
+            self.playwright = await async_playwright().start()
+            state = self.auth_state_path if self.auth_state_path and Path(self.auth_state_path).exists() else None
+            self.startup_phase = "launch"
+            self.browser = await self.playwright.chromium.launch(headless=False)
+            # Issue #14: 不再向目标页面注入任何脚本（原页内控制条已移除）。
+            # 减少侵入、避免被目标站检测，也让 CSP/iframe 场景不再有失效面。
+            self.startup_phase = "context"
+            self.context = await self.browser.new_context(storage_state=state)
+            # Issue #13: 用户直接关闭浏览器时自动收尾。
+            self.browser.on("disconnected", lambda *_: asyncio.create_task(self._on_browser_closed()))
+            self.context.on("page", lambda page: asyncio.create_task(self.attach_page(page)))
+            self.startup_phase = "page"
+            page = await self.context.new_page()
+            await self.attach_page(page)
+            self.startup_phase = "navigate"
+            await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+            self.startup_phase = "ready"
+        except BaseException:
+            await self._cleanup(reason="startup_failed")
+            raise
+
+    async def _cleanup(self, reason: str = "cleanup") -> None:
+        """释放这个会话持有的全部资源。**幂等**：重复调用安全。
+
+        ``stop()`` 与 ``start()`` 的失败路径共用这一份实现——两份各自实现会像
+        auth.py / capture.py 那份登录判定一样「修一漏二」。
+        """
+        self.status = "stopping" if self.status not in {"stopped", "failed"} else self.status
+        # 1. 让 writer 收尾并落盘（它负责把队列里的事件写完）
+        try:
+            if self.writer_task is not None and not self.writer_task.done():
+                await self.event_queue.put(None)
+                await asyncio.wait_for(self.writer_task, timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            pass
+        if self.writer_task is not None and not self.writer_task.done():
+            self.writer_task.cancel()
+        # 2. 取消常驻监控任务
+        for task in (self.idle_task, self.login_task):
+            if task is not None and not task.done():
+                task.cancel()
+        # 3. 关闭浏览器与 playwright 驱动进程（顺序不能反）
+        try:
+            if self.browser is not None:
+                await self.browser.close()
+        except Exception:
+            pass
+        self.browser = None
+        try:
+            playwright = getattr(self, "playwright", None)
+            if playwright is not None:
+                await playwright.stop()
+        except Exception:
+            pass
+        self.playwright = None
+        self.context = None
+        self.pages.clear()
+        self.cdp_sessions.clear()
+        self.emitted_requests.clear()
+        self.pending_extra.clear()
+        self.request_targets.clear()
+        self.request_meta.clear()
+        self.cleanup_reason = reason
+
+    @property
+    def has_live_resources(self) -> bool:
+        """是否还持有任何需要释放的资源（供测试与诊断使用）。"""
+        tasks = [t for t in (self.writer_task, self.idle_task, self.login_task)
+                 if t is not None and not t.done()]
+        return bool(tasks or self.browser is not None or getattr(self, "playwright", None) is not None)
 
     def mark_auth_ready(self) -> None:
         self.auth_ready = True
@@ -433,25 +510,61 @@ class CaptureSession:
             self.emitted_requests.pop(request_id, None)
             self.pending_extra.pop(request_id, None)
 
+    def _event_cost(self, event: dict[str, Any]) -> int:
+        """粗略估计一条事件在内存里的体积（字节）。
+
+        只需要「同量级」：用途是给队列设总量预算，不是精确计量。
+        响应体是唯一可能很大的字段，优先按它的长度算，其余按事件条数计一个常数。
+        """
+        body = event.get("body")
+        if isinstance(body, str):
+            return len(body) + 512
+        return 512
+
     async def emit(self, event: dict[str, Any]) -> None:
-        if self.status == "capturing":
-            await self.event_queue.put(event)
+        """把事件放进写入队列；**超出内存预算时丢最旧的并计数**。
+
+        改造前队列无上限：上限设成 0（不限制）或 store 之后，一个大响应就能让队列
+        堆到几百 MB，而磁盘写入是分批的。这里给队列一个总字节预算，超了就丢最旧的
+        事件——丢掉的条数会落到会话元数据里，不会无声无息。
+        """
+        if self.status != "capturing":
+            return
+        cost = self._event_cost(event)
+        if self.queued_bytes + cost > self.max_queue_bytes and not self.event_queue.empty():
+            # 丢最旧的，直到腾出空间（单条就超预算时允许它独自进队，否则会永远丢不完）
+            while (not self.event_queue.empty()
+                   and self.queued_bytes + cost > self.max_queue_bytes):
+                try:
+                    dropped = self.event_queue.get_nowait()
+                    self.queued_bytes -= self._event_cost(dropped)
+                    self.dropped_events += 1
+                except asyncio.QueueEmpty:
+                    break
+        self.queued_bytes += cost
+        await self.event_queue.put(event)
 
     async def _writer(self) -> None:
         batch: list[dict[str, Any]] = []
+        batch_cost = 0
         while True:
             try:
                 item = await asyncio.wait_for(self.event_queue.get(), timeout=1)
             except asyncio.TimeoutError:
                 item = None
             if item is not None:
+                # 出队即归还预算，否则队列会「进得去、出不来」，越跑越满。
+                self.queued_bytes = max(0, self.queued_bytes - self._event_cost(item))
                 batch.append(item)
-            if batch and (len(batch) >= 50 or item is None):
+                batch_cost += self._event_cost(item)
+            # 批次也按体积切：50 条大响应一起序列化会瞬间吃掉一大块内存。
+            if batch and (len(batch) >= 50 or batch_cost >= 8 * 1024 * 1024 or item is None):
                 with self.capture_path.open("a", encoding="utf-8") as stream:
                     for event in batch:
                         stream.write(json.dumps(event, ensure_ascii=False) + "\n")
                     stream.flush()
                 batch.clear()
+                batch_cost = 0
             if item is None and self.status == "stopping" and self.event_queue.empty():
                 break
 
@@ -483,15 +596,8 @@ class CaptureSession:
         async with self.stop_lock:
             if self.status in {"stopped", "failed"}:
                 return self.metadata()
-            self.status = "stopping"
             self.stop_reason = reason
-            await self.event_queue.put(None)
-            if self.writer_task:
-                await self.writer_task
-            if self.browser:
-                await self.browser.close()
-            if getattr(self, "playwright", None):
-                await self.playwright.stop()
+            await self._cleanup(reason=reason)
             self.status = "stopped"
             self.store.write_metadata(self.session_id, self.metadata())
             return self.metadata()
@@ -508,8 +614,18 @@ class CaptureSession:
                 "response_body_limit": self.response_limit,
                 "over_limit_behavior": self.over_limit_behavior,
                 "script_save_limit": self.script_save_limit,
+                "max_queue_bytes": self.max_queue_bytes,
             },
+            # 丢弃/截断计数：内容丢失必须可见，而不是让人事后才发现「怎么少了一截」。
+            "dropped_events": self.dropped_events,
+            "queued_bytes": self.queued_bytes,
         }
+        if self.dropped_events:
+            metadata["dropped_events_note"] = (
+                f"写入队列超出内存预算（{self.max_queue_bytes // 1024} KB），"
+                f"已丢弃最旧的 {self.dropped_events} 条事件。"
+                "如需完整保留，可调大 capture.max_queue_bytes 或分批抓包。"
+            )
         if not self.policy.active:
             metadata["redaction_full"] = True
             metadata["warning"] = (

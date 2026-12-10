@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent
 INCLUDE = (
     "pyproject.toml",
     "requirements.txt",
+    "requirements-dev.txt",
     "README.md",
     "README.en.md",
     "SKILL.md",
@@ -90,10 +91,56 @@ def build_zip(dest: Path, root: Path = ROOT) -> list[str]:
     return [arcname for arcname, _ in entries]
 
 
+def verify_zip(dest: Path, *, python: str | None = None) -> int:
+    """解包到临时目录并**实跑测试**——发布前对「实际发出去的东西」做验收。
+
+    为什么不能在仓库里跑一遍就当验收：包内是**解包后的子集**，路径、相对引用、
+    `tests/` 对仓库根脚本的依赖都可能与仓库不同。改造前没人对 zip 本身做过验证，
+    于是「包内 test_package_agent.py 因为找不到 package-agent.py 而必然失败」这种
+    问题只能等使用者撞上。
+    """
+    import subprocess
+    import sys
+    import tempfile
+
+    if not dest.exists():
+        print(f"[verify] 找不到 {dest}，先打包再验收")
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="wae-verify-") as tmp:
+        target = Path(tmp) / "skill"
+        with zipfile.ZipFile(dest) as zf:
+            zf.extractall(target)
+        print(f"[verify] 解包到 {target}")
+
+        if "SKILL.md" not in {p.name for p in target.iterdir()}:
+            print("[verify] FAIL：SKILL.md 不在包根，技能导入会失败")
+            return 1
+
+        # 包内的测试里，依赖仓库专属脚本的那些应当**明确 skip**，而不是红。
+        result = subprocess.run(
+            [python or sys.executable, "-m", "pytest", "tests", "-q",
+             "--override-ini=asyncio_mode=auto"],
+            cwd=str(target), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=600,
+        )
+        tail = "\n".join((result.stdout or "").strip().splitlines()[-12:])
+        print(tail)
+        if result.returncode == 0:
+            print("[verify] PASS：解包后的技能包测试全部通过")
+            return 0
+        print("[verify] FAIL：解包后的技能包测试未通过")
+        if result.stderr:
+            print(result.stderr[-2000:])
+        return result.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="打包 web-api-extractor 技能导入包")
     parser.add_argument("-o", "--output", default="web-api-extractor-agent.zip",
                         help="输出 zip 路径；相对路径按仓库根解析（默认在仓库根建 %(default)s）")
+    parser.add_argument("--verify", action="store_true",
+                        help="打包后解包到临时目录并实跑测试（发布前验收用）")
     args = parser.parse_args(argv)
 
     dest = Path(args.output)
@@ -107,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Created {dest}")
     print(f"  {len(names)} 个文件，{dest.stat().st_size} 字节")
     print(f"  zip 内有 SKILL.md: {'SKILL.md' in names}")
+    if args.verify:
+        return verify_zip(dest)
     return 0
 
 

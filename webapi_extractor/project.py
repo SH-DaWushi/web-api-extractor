@@ -143,6 +143,66 @@ def _tool_name(endpoint: dict[str, Any], used: set[str]) -> str:
     return candidate
 
 
+def filter_reason(endpoint: dict[str, Any]) -> str | None:
+    """该端点在默认生成时被跳过的原因；不跳过返回 None。
+
+    抽成独立函数是为了让「按编号选择端点」能说清「这个编号存在，但被过滤了」
+    与「这个编号压根不存在」——两者对调用方的下一步动作完全不同。
+    """
+    if endpoint.get("noise"):
+        return "noise"
+    if endpoint.get("not_independently_callable"):
+        return "not_independently_callable"
+    if endpoint.get("non_json_response"):
+        return "non_json_response"
+    return None
+
+
+def select_endpoints_by_id(
+    analysis: dict[str, Any], endpoint_ids: list[str], include_noise: bool = False
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按**分析阶段的原始编号**挑选端点，返回 (选中, 问题列表)。
+
+    为什么不能用「过滤后再按顺序编号」：``endpoint_id`` 是 ``analyze_traffic`` 交给
+    Agent 的衔接键，Agent 选 ``ep_002`` 时指的是分析结果里的第 2 条。若先过滤噪音
+    再重新从 1 编号，选中的就会是**另一个接口**；更糟的是选 ``ep_003`` 时会报
+    「不存在」——而端点明明存在。实测：噪音端点排在第 2 位时，过滤后 ``ep_002``
+    原来指向 ``/collect``、过滤后变成了 ``/api/b``。
+
+    ``include_noise=True`` 时不过滤（与 ``session_to_registry_entries`` 的语义一致）。
+
+    问题列表里每项形如 ``{"endpoint_id", "reason", "path", "method", "host"}``：
+    ``reason`` 为 ``filter_reason`` 的值（存在但默认不生成）或 ``"not_found"``。
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for index, endpoint in enumerate(analysis.get("endpoints", []) or [], start=1):
+        endpoint_id = str(endpoint.get("endpoint_id") or f"ep_{index:03d}")
+        # 把回填的编号写回一份副本再登记：调用方（generate）要按同一个编号去匹配
+        # 已转换的 entries，而 entries 那边也是用「有就用、没有就按位置生成」的规则。
+        # 只在局部变量里生成而不写回，两边的编号就会对不上（选 ep_002 却匹配不到任何条目）。
+        if not endpoint.get("endpoint_id"):
+            endpoint = {**endpoint, "endpoint_id": endpoint_id}
+        by_id[endpoint_id] = endpoint
+
+    selected: list[dict[str, Any]] = []
+    problems: list[dict[str, Any]] = []
+    for wanted in endpoint_ids:
+        endpoint = by_id.get(wanted)
+        if endpoint is None:
+            problems.append({"endpoint_id": wanted, "reason": "not_found"})
+            continue
+        reason = None if include_noise else filter_reason(endpoint)
+        if reason is not None:
+            problems.append({
+                "endpoint_id": wanted, "reason": reason,
+                "method": endpoint.get("method"), "host": endpoint.get("host"),
+                "path": endpoint.get("path"),
+            })
+            continue
+        selected.append(endpoint)
+    return selected, problems
+
+
 def session_to_registry_entries(analysis: dict[str, Any], session_id: str, include_noise: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Convert an analyze_capture() result into registry endpoint entries + host auth info.
 
@@ -153,10 +213,14 @@ def session_to_registry_entries(analysis: dict[str, Any], session_id: str, inclu
     Issue #16：默认跳过 `non_json_response` 的端点（页面/控件端点，响应为
     HTML/302，非 JSON 数据接口）。
     传 include_noise=True 可保留（用于人工复核）。
+
+    每条 entry 保留 ``analysis_endpoint_id``——**分析阶段的原始编号**。过滤会让编号
+    错位，想让 "ep_00N" 始终指向同一个接口，就必须把原始编号带下来
+    （见 ``select_endpoints_by_id``）。
     """
     used: set[str] = set()
     entries: list[dict[str, Any]] = []
-    for endpoint in analysis.get("endpoints", []):
+    for index, endpoint in enumerate(analysis.get("endpoints", []), start=1):
         if endpoint.get("noise") and not include_noise:
             continue
         if endpoint.get("not_independently_callable") and not include_noise:
@@ -166,6 +230,7 @@ def session_to_registry_entries(analysis: dict[str, Any], session_id: str, inclu
         path = endpoint.get("path", "")
         path_params = [seg.strip("{}") for seg in path.split("/") if seg.startswith("{")]
         entries.append({
+            "analysis_endpoint_id": str(endpoint.get("endpoint_id") or f"ep_{index:03d}"),
             "tool_name": _tool_name(endpoint, used),
             "method": endpoint.get("method", "GET"),
             "host": endpoint.get("host", ""),
@@ -204,28 +269,172 @@ def _match_key(entry: dict[str, Any]) -> tuple[str, str, str]:
     return (entry.get("method", ""), entry.get("host", ""), entry.get("path", ""))
 
 
+def _param_names(values: Any) -> set[str]:
+    return set((values or {}).keys()) if isinstance(values, dict) else set()
+
+
+def _schema_props(schema: Any) -> dict[str, str]:
+    """把 JSON Schema 收敛成 ``{属性名: 类型}``。
+
+    只取顶层 properties 的 type——深层嵌套的比较会因样本数差异产生大量噪音，
+    而「顶层字段名或类型变了」已经足够提示调用方去看一眼。
+    """
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return {}
+    out: dict[str, str] = {}
+    for name, spec in props.items():
+        if isinstance(spec, dict):
+            type_name = spec.get("type")
+            if isinstance(type_name, list):
+                type_name = "|".join(str(t) for t in type_name)
+            out[str(name)] = str(type_name or "any")
+        else:
+            out[str(name)] = "any"
+    return out
+
+
+def _schema_required(schema: Any) -> set[str]:
+    if not isinstance(schema, dict):
+        return set()
+    required = schema.get("required")
+    return {str(name) for name in required} if isinstance(required, list) else set()
+
+
+def _compare_schema(
+    name: str, old_schema: Any, new_schema: Any
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """比较请求/响应 Schema，返回 (变化列表, 不兼容原因)。
+
+    不兼容（breaking）的判定保守但明确：
+      * 字段**消失**——调用方原来能读到的数据没了；
+      * 字段**类型变了**——原本当字符串用的地方变成数字，反序列化/后续处理会出错。
+    字段新增、必填变可选都算兼容。
+    """
+    changes: list[dict[str, Any]] = []
+    breaking: list[str] = []
+    old_props = _schema_props(old_schema)
+    new_props = _schema_props(new_schema)
+    if not old_props and not new_props:
+        return changes, breaking
+
+    removed = sorted(set(old_props) - set(new_props))
+    added = sorted(set(new_props) - set(old_props))
+    retyped = sorted(k for k in set(old_props) & set(new_props)
+                     if old_props[k] != new_props[k])
+    if removed:
+        changes.append({"change": f"{name}_fields_removed", "fields": removed})
+        breaking.append(f"{name}:字段消失 {removed}")
+    if added:
+        changes.append({"change": f"{name}_fields_added", "fields": added})
+    if retyped:
+        changes.append({
+            "change": f"{name}_field_types_changed",
+            "fields": {k: {"registry": old_props[k], "capture": new_props[k]} for k in retyped},
+        })
+        breaking.append(f"{name}:字段类型变化 {retyped}")
+
+    old_req, new_req = _schema_required(old_schema), _schema_required(new_schema)
+    newly_required = sorted(new_req - old_req)
+    if newly_required:
+        changes.append({"change": f"{name}_fields_now_required", "fields": newly_required})
+        breaking.append(f"{name}:新增必填 {newly_required}")
+    return changes, breaking
+
+
 def diff_registry(registry: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compare fresh capture entries against the registry. Read-only."""
+    """Compare fresh capture entries against the registry. Read-only.
+
+    比对的维度（改造前只看 query 参数的**键集合**，其余全部漏检）：
+
+      * query 参数名集合；
+      * 表单体字段名集合（``request_body_params``，传统系统的主要传参方式）；
+      * 请求 / 响应 Schema 的**顶层字段名与类型**、必填性变化；
+      * ``auth_required`` 翻转。
+
+    变化按 ``breaking`` 标记不兼容项：字段消失、类型变化、新增必填。合并**不会**因此
+    拒绝（有 `allow_auth_change` 的先例只用于鉴权 scheme），但报告必须让调用方看见。
+
+    「本轮未观测到」与「确认下线」分开列：``unseen_endpoints`` 只是这一轮没抓到，
+    端点**仍然在**（``unseen_since`` 永不自动删除）；``deprecated_endpoints`` 是人工
+    确认下线的。混为一谈会让调用方误以为端点被删了。
+    """
     existing = {_match_key(e): e for e in registry.get("endpoints", []) if e.get("status") != "deprecated"}
+    deprecated = [{"tool_name": e.get("tool_name"), "method": e.get("method"),
+                   "host": e.get("host"), "path": e.get("path")}
+                  for e in registry.get("endpoints", []) if e.get("status") == "deprecated"]
     fresh = {_match_key(e): e for e in entries}
     new = [e for key, e in fresh.items() if key not in existing]
+
     changed: list[dict[str, Any]] = []
+    breaking_endpoints: list[dict[str, Any]] = []
     for key, e in fresh.items():
         old = existing.get(key)
         if not old:
             continue
-        old_qp = {k: v for k, v in (old.get("query_params") or {}).items()}
-        new_qp = {k: v for k, v in (e.get("query_params") or {}).items()}
-        if set(old_qp) != set(new_qp):
-            changed.append({"tool_name": old["tool_name"], "change": "query_params",
+        item: dict[str, Any] = {"tool_name": old.get("tool_name"),
+                                "method": old.get("method"),
+                                "host": old.get("host"), "path": old.get("path")}
+        changes: list[dict[str, Any]] = []
+        breaking: list[str] = []
+
+        old_qp, new_qp = _param_names(old.get("query_params")), _param_names(e.get("query_params"))
+        if old_qp != new_qp:
+            changes.append({"change": "query_params",
                             "registry": sorted(old_qp), "capture": sorted(new_qp)})
-    # Auth-scheme drift is a hard stop: never silently merge.
-    auth_changes: list[dict[str, Any]] = []
-    # (host scheme comparison is done by caller with hosts info)
-    unseen = [{"tool_name": e["tool_name"], "method": e["method"], "host": e["host"], "path": e["path"]}
+            if old_qp - new_qp:
+                breaking.append(f"query 参数消失 {sorted(old_qp - new_qp)}")
+
+        old_body = _param_names(old.get("request_body_params"))
+        new_body = _param_names(e.get("request_body_params"))
+        if old_body != new_body:
+            changes.append({"change": "request_body_params",
+                            "registry": sorted(old_body), "capture": sorted(new_body)})
+            if old_body - new_body:
+                breaking.append(f"表单字段消失 {sorted(old_body - new_body)}")
+
+        for name, old_key, new_key in (("request", "request_schema", "request_schema"),
+                                       ("response", "response_schema", "response_schema")):
+            sub_changes, sub_breaking = _compare_schema(name, old.get(old_key), e.get(new_key))
+            changes.extend(sub_changes)
+            breaking.extend(sub_breaking)
+
+        if bool(old.get("auth_required")) != bool(e.get("auth_required")):
+            changes.append({"change": "auth_required",
+                            "registry": bool(old.get("auth_required")),
+                            "capture": bool(e.get("auth_required"))})
+            if e.get("auth_required"):
+                breaking.append("现在需要鉴权（此前判定为公开接口）")
+
+        if changes:
+            item["changes"] = changes
+            item["breaking"] = bool(breaking)
+            item["breaking_reasons"] = breaking
+            changed.append(item)
+            if breaking:
+                breaking_endpoints.append(item)
+
+    unseen = [{"tool_name": e.get("tool_name"), "method": e.get("method"),
+               "host": e.get("host"), "path": e.get("path"),
+               "unseen_since": e.get("unseen_since")}
               for key, e in existing.items() if key not in fresh]
-    return {"new_endpoints": new, "changed_endpoints": changed, "unseen_endpoints": unseen,
-            "counts": {"new": len(new), "changed": len(changed), "unseen": len(unseen)}}
+
+    return {
+        "new_endpoints": new,
+        "changed_endpoints": changed,
+        "breaking_endpoints": breaking_endpoints,
+        "unseen_endpoints": unseen,
+        "deprecated_endpoints": deprecated,
+        "counts": {
+            "new": len(new),
+            "changed": len(changed),
+            "breaking": len(breaking_endpoints),
+            "unseen": len(unseen),
+            "deprecated": len(deprecated),
+        },
+    }
 
 
 def diff_hosts(registry_hosts: dict[str, Any], capture_hosts: dict[str, Any]) -> list[dict[str, Any]]:

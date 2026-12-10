@@ -16,6 +16,7 @@ try {
     $include = @(
         "pyproject.toml",
         "requirements.txt",
+        "requirements-dev.txt",
         "README.md",
         "README.en.md",
         "SKILL.md",
