@@ -82,6 +82,13 @@ flowchart TB
 **官方包挂在 GitHub Releases**（`v0.1.0` 起，每个 tag 挂一份对应的 zip），使用者直接下载即可，
 不必自己拉仓库再打包。
 
+发布前建议带上 `--verify`：它会把打好的包**解包到临时目录并实跑测试**，确认「实际发出去的
+那份东西」是能用的，而不只是仓库源码能跑（包内是子集，路径与依赖都可能不同）：
+
+```bash
+python package-agent.py --verify
+```
+
 **B. 从源码用（自己动手 / 二次开发）** —— 本节以下内容都是给这类使用者的。
 **本项目未发布到 PyPI，必须先从源码取用。**
 
@@ -452,6 +459,7 @@ python -m webapi_extractor settings --no-browser --port 8424
 | **GraphQL 语义** | 当普通 POST 端点处理，不展开 query / mutation | 无相关实现 |
 | **protobuf / 二进制响应** | 不解码（base64 只用于算长度），拿不到结构化字段 | `capture.py`、`analyzer.py` |
 | **大响应拿 Schema** | 默认（`drop`）下超响应上限的响应体**整条丢弃**，该端点没有 `response_schema`。可改用 `capture.over_limit_behavior=truncate` 或上限设 0 来避免（见「设置」一节） | `capture.py` |
+| **超大响应的内存占用** | 响应体是**整条读进内存**再判断是否超限的；上限设 0 时单个响应就会占满内存。写入队列有总字节预算（`capture.capture_max_queue_bytes`，超预算丢最旧并计数），但**单条响应本身**没有内存上限 | `capture.py` |
 | **纯 Cookie / SSO 站点自动续期** | 没有自动重登录，过期须重新授权（见「续期语义」） | `generator.py`（`if auth_login:`） |
 | **无桌面环境** | 抓包与交互式登录必须弹出真实浏览器窗口，只有登录探测是无头的 | `capture.py`、`auth.py`、`probe.py` |
 | **非 Windows 的加密持久化** | DPAPI 不可用 → 凭据/token 只在内存，重启不恢复（静默降级） | `generator.py` |
@@ -500,11 +508,12 @@ WebAPIExtractor/
 ├─ install-agent.ps1            # 装依赖 + Chromium（供 Agent 导入）
 ├─ package-agent.py / .ps1      # 打包成可分发的 zip（清单一致，产物相同）
 ├─ pyproject.toml               # 打包元数据（含 license / readme / classifiers）
-├─ requirements.txt             # 运行 + 测试依赖
+├─ requirements.txt             # 运行依赖（精确锁定）
+├─ requirements-dev.txt         # 开发/测试依赖（含 -r requirements.txt）
 ├─ LICENSE                      # 自拟使用条款（非 SPDX / OSI）
 ├─ .gitignore / .gitattributes  # 忽略运行产物；锁定行尾（*.sh 必须为 LF）
 ├─ .vscode/mcp.json             # 把本服务注册为 stdio MCP（无本机绝对路径）
-├─ tests/                       # pytest 套件（35 个文件）
+├─ tests/                       # pytest 套件（41 个文件）
 └─ webapi_extractor/
    ├─ __main__.py               # CLI：doctor | serve-http | settings |（默认）stdio
    ├─ server.py                 # MCP Server 与工具注册
@@ -539,9 +548,12 @@ python -m pytest tests -q
 
 注意三点：
 
-- `requirements.txt` 里带了 `pytest` / `pytest-asyncio`（bootstrap 会装上），所以
-  走 bootstrap 的环境可以直接跑；而 `pip install -e .` **不会**装测试运行器 ——
-  此时需自行安装，否则 `asyncio_mode=auto` 会被静默忽略、异步用例全部失败。
+- **依赖分成两份**：`requirements.txt` 是运行依赖（精确锁定版本），`requirements-dev.txt`
+  是开发/测试依赖（`-r requirements.txt` + `pytest` / `pytest-asyncio`）。
+  走 bootstrap 的环境会装 dev 那份，可以直接跑；而 `pip install -e .` 只装
+  `pyproject.toml` 的 `dependencies`，**不会**装测试运行器 —— 此时需
+  `pip install -r requirements-dev.txt`，否则 `asyncio_mode=auto` 会被静默忽略、
+  异步用例全部失败。
 - 套件是单元级的，**不会启动浏览器**。
 - **测试没覆盖什么**（如实说明，别把「没测到」当成「没问题」）：
   - `server.py` 的**会话与抓包类**工具（probe / login / capture / analyze / update_endpoint /

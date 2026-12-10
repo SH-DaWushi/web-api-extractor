@@ -672,16 +672,29 @@ def _absolute_url(base_netloc: str, scheme: str, target: str) -> str:
 
 
 def _load_events(capture_path: Path) -> list[dict[str, Any]]:
-    events = []
+    """逐行读取抓包日志。
+
+    改造前是 ``read_text().splitlines()``：**整个文件先读进内存**再切行，等于同时持有
+    「原始字符串」与「字符串列表」两份拷贝。``capture.jsonl`` 只追加、无轮转，而 v0.3.0
+    又允许把响应体上限设为 0，长会话下这个峰值会成倍放大。
+
+    改成逐行迭代后，常驻内存只剩「解析出来的事件」这一份——事件本身仍然全量留在
+    列表里（后续分组与 Schema 推导需要），但省掉了那份与文件大小成正比的原始文本。
+    """
+    events: list[dict[str, Any]] = []
     if not capture_path.exists():
         return events
-    for line in capture_path.read_text(encoding="utf-8").splitlines():
-        try:
-            value = json.loads(line)
+    with capture_path.open("r", encoding="utf-8", errors="replace", newline="") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             if isinstance(value, dict):
                 events.append(value)
-        except json.JSONDecodeError:
-            continue
     return events
 
 

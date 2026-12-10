@@ -22,11 +22,24 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PS1 = ROOT / "package-agent.ps1"
+PY = ROOT / "package-agent.py"
+
+# 本文件验证的是**仓库根上的两份打包脚本**是否一致。而技能导入包里按设计不含这两个
+# 脚本（它们是发布者工具，不是使用者需要的东西），所以包内跑这份测试必然失败。
+# 这不是缺陷，是场景不适用——显式 skip 并说明原因，比留下一片红要诚实。
+_REPO_ONLY = pytest.mark.skipif(
+    not (PY.exists() and PS1.exists()),
+    reason="仅适用于仓库源码树：技能导入包按设计不含 package-agent.py/.ps1",
+)
+pytestmark = _REPO_ONLY
 
 
 def _load_module():
     """文件名带连字符，import 语句用不了，用 spec 直接加载。"""
-    spec = importlib.util.spec_from_file_location("package_agent", ROOT / "package-agent.py")
+    if not PY.exists():
+        # 包内场景：模块级加载会直接失败，这里返回 None，由 pytestmark 统一 skip。
+        return None
+    spec = importlib.util.spec_from_file_location("package_agent", PY)
     assert spec and spec.loader, "加载 package-agent.py 失败"
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

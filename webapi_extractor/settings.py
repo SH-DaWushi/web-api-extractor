@@ -276,6 +276,16 @@ _FIELDS: tuple[Field, ...] = (
         },
     ),
     Field(
+        "capture.capture_max_queue_bytes", "int", 64 * 1024 * 1024, "capture",
+        "写入队列内存预算（字节）",
+        "待落盘事件在内存里的总量上限；超出时丢弃最旧的并记录条数。把响应体上限设为 0 时，"
+        "这一项决定了内存峰值的上限。",
+        "Write-queue memory budget (bytes)",
+        "Total in-memory size of pending events; oldest are dropped (and counted) when exceeded. "
+        "This bounds peak memory when the response ceiling is set to 0.",
+        minimum=1024 * 1024, maximum=INT_MAX, advanced=True,
+    ),
+    Field(
         "capture.script_save_limit", "int", 2 * 1024 * 1024, "capture",
         "单个脚本留存上限（字节）",
         "抓到的 JS/CSS 另存到会话目录，加密检测从其中提取公钥。0 = 不限制。",

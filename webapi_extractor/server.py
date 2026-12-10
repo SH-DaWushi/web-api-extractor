@@ -60,6 +60,12 @@ register_on_mcp(mcp, settings_api)
 
 
 async def _start_capture(capture: CaptureSession) -> None:
+    """启动抓包会话；失败时记录**卡在哪一步**并保证资源已释放。
+
+    资源释放由 ``CaptureSession.start()`` 自己负责（它会在任何异常时调 ``_cleanup``）。
+    这里只做两件事：把失败落盘为可读的元数据；把会话从注册表移除，避免留下一个
+    永远 `failed`、又占着 `max_sessions` 名额的死会话。
+    """
     try:
         await capture.start()
     except Exception as exc:
@@ -67,7 +73,17 @@ async def _start_capture(capture: CaptureSession) -> None:
         capture.stop_reason = "startup_failed"
         metadata = capture.metadata()
         metadata["error"] = f"{type(exc).__name__}: {exc}"
+        metadata["startup_phase"] = capture.startup_phase
+        metadata["resources_released"] = not capture.has_live_resources
+        metadata["hint"] = {
+            "playwright": "Playwright 驱动启动失败，通常是环境未装好（跑 doctor --install）。",
+            "launch": "Chromium 启动失败：可能未安装浏览器内核，或被安全软件拦截。",
+            "context": "浏览器上下文创建失败：登录态文件可能损坏，可删掉 auth_states 里对应文件重试。",
+            "page": "创建标签页失败：浏览器可能已被用户关闭。",
+            "navigate": "目标页面打不开：检查 URL 与网络/代理设置（proxy_env）。",
+        }.get(capture.startup_phase, "启动失败，详见 error。")
         store.write_metadata(capture.session_id, metadata)
+        capture_sessions.pop(capture.session_id, None)
 
 
 def audited(function: Callable[..., Awaitable[dict[str, Any]]]) -> Callable[..., Awaitable[dict[str, Any]]]:
@@ -139,6 +155,7 @@ async def start_capture(
         policy=settings.policy,
         over_limit_behavior=settings.over_limit_behavior,
         script_save_limit=settings.script_save_limit,
+        max_queue_bytes=settings.capture_max_queue_bytes,
     )
     capture_sessions[session_id] = capture
     initial_status = "authenticating" if auth_state_path is None else "capturing"

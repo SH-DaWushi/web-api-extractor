@@ -13,8 +13,13 @@
 → export_project(project_dir, out_dir)                      # 导出用户态分发包
 ```
 
-- `diff_capture` 只比对**新增端点**、**query 参数名集合的变化**与**本轮未见端点**；它不报值变化，
-  也不看请求体与响应结构。**要不要合并由用户拍板**——先把报告讲给用户听，再动手合并。
+- `diff_capture` 比对：新增端点、query 参数名集合、**表单体字段集合**、**请求/响应 Schema 的
+  顶层字段与类型**、必填性变化、`auth_required` 翻转；它**不报参数值变化**（值随抓包变是常态，
+  报出来只是噪音）。**要不要合并由用户拍板**——先把报告讲给用户听，再动手合并。
+- 报告里的 `breaking_endpoints` 是**不兼容变化**（字段消失 / 类型变化 / 新增必填 / 现在需要鉴权）。
+  有 breaking 时必须先告诉用户影响面，再决定合并。
+- `unseen_endpoints` 与 `deprecated_endpoints` **分开列**：前者只是本轮没抓到、端点仍在
+  （`unseen_since` 永不自动删除）；后者是人工确认下线的。别把前者说成「接口被删了」。
 - 参数提示：`merge_capture(..., endpoint_keys=[...])` 可只合并选定端点；**鉴权 scheme 发生变化时
   必须显式传 `allow_auth_change=true`**（默认拒绝，防止鉴权方式被静默改写）。
 - **不要用 `generate_mcp_server` 去「更新」已有项目**：它默认会**拒绝**（返回

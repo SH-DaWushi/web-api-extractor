@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-api-extractor"
-version = "0.3.1"
+version = "0.4.0"
 description = "Extract web APIs into a local FastMCP server"
 readme = "README.md"
 # 自拟条款，非 SPDX/OSI 许可：显式声明让元数据与 LICENSE 一致。
@@ -13,9 +13,13 @@ license = { file = "LICENSE" }
 authors = [{ name = "SH-DaWushi" }]
 requires-python = ">=3.10"
 dependencies = [
-    "fastmcp>=2.0",
-    "httpx>=0.27",
-    "playwright>=1.45",
+    # 与 requirements.txt 保持同一版本区间（tests/test_dependency_spec.py 断言两边一致）。
+    # requirements.txt 里是精确版本；这里是允许的区间，避免 `pip install -e .` 被锁死到
+    # 某个补丁号而无法获得安全修复。
+    "fastmcp>=4.0.10,<5",
+    "httpx>=0.28.1,<0.29",
+    "playwright>=1.63.0,<2",
+    "uvicorn>=0.54.0,<1",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

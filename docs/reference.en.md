@@ -93,6 +93,14 @@ identical output, so either will do; the contents match the skill folder.
 **Official packages are attached to GitHub Releases** (from `v0.1.0` onward, each tag carries its own
 zip), so users can just download one instead of pulling the repository and packaging it themselves.
 
+Before publishing, pass `--verify`: it **unpacks the built zip into a temporary directory and runs the
+tests there**, confirming that the thing you are actually shipping works — not merely that the
+repository source does (the package is a subset, with different paths and dependencies):
+
+```bash
+python package-agent.py --verify
+```
+
 **B. Working from source (doing it yourself / secondary development)** — everything below this point
 is for that audience. **This project is not published to PyPI, so you must work from source.**
 
@@ -502,6 +510,7 @@ when you hit one, use a different approach.
 | **GraphQL semantics** | Treated as an ordinary POST endpoint; queries / mutations are not expanded | No implementation |
 | **protobuf / binary responses** | Not decoded (base64 is used only to compute length), so no structured fields | `capture.py`, `analyzer.py` |
 | **Schemas for large responses** | By default (`drop`) a response over the ceiling is **dropped entirely**; that endpoint has no `response_schema`. Switch `capture.over_limit_behavior` to `truncate` or set the ceiling to 0 to avoid it (see Settings) | `capture.py` |
+| **Memory for very large responses** | A response body is **read into memory whole** before the ceiling is applied; with a ceiling of 0 a single response can occupy all of it. The write queue has a total byte budget (`capture.capture_max_queue_bytes`, oldest events dropped and counted), but an individual response has no memory cap | `capture.py` |
 | **Automatic renewal for pure-Cookie / SSO sites** | No automatic re-login; expiry requires re-authorizing (see "Renewal semantics") | `generator.py` (`if auth_login:`) |
 | **Machines without a desktop** | Capture and interactive login must open a real browser window; only login probing is headless | `capture.py`, `auth.py`, `probe.py` |
 | **Encrypted persistence on non-Windows** | DPAPI is unavailable → credentials/tokens stay in memory and do not survive a restart (a silent degradation) | `generator.py` |
@@ -554,11 +563,12 @@ web-api-extractor/
 ├─ install-agent.ps1            # Install deps + Chromium (for agent import)
 ├─ package-agent.py / .ps1      # Package into a distributable zip (identical manifests, identical output)
 ├─ pyproject.toml               # Packaging metadata (incl. license / readme / classifiers)
-├─ requirements.txt             # Runtime + test dependencies
+├─ requirements.txt             # Runtime dependencies (exact pins)
+├─ requirements-dev.txt         # Dev/test dependencies (includes -r requirements.txt)
 ├─ LICENSE                      # Custom terms of use (not SPDX / OSI)
 ├─ .gitignore / .gitattributes  # Ignore runtime artifacts; pin line endings (*.sh must be LF)
 ├─ .vscode/mcp.json             # Registers this server as a stdio MCP server (no absolute local paths)
-├─ tests/                       # pytest suite (35 files)
+├─ tests/                       # pytest suite (41 files)
 └─ webapi_extractor/
    ├─ __main__.py               # CLI: doctor | serve-http | settings | (default) stdio
    ├─ server.py                 # MCP server and tool registration
@@ -593,10 +603,13 @@ python -m pytest tests -q
 
 Three things to note:
 
-- `requirements.txt` includes `pytest` / `pytest-asyncio` (the bootstrap installs them), so an
-  environment set up via bootstrap can run the suite directly; `pip install -e .` does **not**
-  install a test runner — install one yourself, otherwise `asyncio_mode=auto` is silently ignored
-  and every async test fails.
+- **Dependencies are split in two files**: `requirements.txt` holds the runtime dependencies
+  (exact pinned versions) and `requirements-dev.txt` holds the dev/test ones
+  (`-r requirements.txt` plus `pytest` / `pytest-asyncio`). An environment set up via bootstrap
+  installs the dev file and can run the suite directly; `pip install -e .` only installs the
+  `dependencies` from `pyproject.toml` and does **not** install a test runner — run
+  `pip install -r requirements-dev.txt`, otherwise `asyncio_mode=auto` is silently ignored and
+  every async test fails.
 - The suite is unit-level and **never launches a browser**.
 - **What the tests do not cover** (stated plainly — do not read "untested" as "fine"):
   - the **session and capture** tools in `server.py` (probe / login / capture / analyze /

@@ -104,13 +104,22 @@ class TestDiffRegistry:
 
     def test_known_endpoint_not_reported_as_new(self):
         report = diff_registry(_registry([_stored()]), _entries([_ep("pets")])[0])
-        assert report["counts"] == {"new": 0, "changed": 0, "unseen": 0}
+        assert report["counts"]["new"] == 0
+        assert report["counts"]["changed"] == 0
+        assert report["counts"]["unseen"] == 0
+        # #5 之后计数多了 breaking / deprecated 两项，这里一并钉住
+        assert report["counts"]["breaking"] == 0
+        assert report["counts"]["deprecated"] == 0
 
     def test_query_param_nameset_change_reported(self):
         registry = _registry([_stored(query_params={"page": ["1"]})])
         report = diff_registry(registry, _entries([_ep("pets", query_params={"page": ["1"], "size": ["20"]})])[0])
-        assert report["changed_endpoints"] == [{"tool_name": "get_api_pets", "change": "query_params",
-                                                "registry": ["page"], "capture": ["page", "size"]}]
+        assert len(report["changed_endpoints"]) == 1
+        item = report["changed_endpoints"][0]
+        assert item["tool_name"] == "get_api_pets"
+        assert item["breaking"] is False, "新增 query 参数是兼容变化"
+        assert item["changes"] == [{"change": "query_params",
+                                    "registry": ["page"], "capture": ["page", "size"]}]
 
     def test_value_change_not_reported(self):
         """文档写明「不报值变化」：参数值随抓包变是常态，报出来只会是噪音。"""

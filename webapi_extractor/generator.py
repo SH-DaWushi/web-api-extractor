@@ -23,6 +23,7 @@ from .project import (
     load_registry,
     merge_registry,
     project_exists,
+    select_endpoints_by_id,
     session_to_registry_entries,
     set_auth_login,
 )
@@ -975,31 +976,107 @@ def render_server(
         (e for e in endpoints if e.get("method") == "GET" and not e.get("auth_required")),
         next((e for e in endpoints if e.get("method") == "GET"), None),
     )
-    smoke_host = json.dumps(get_endpoint["host"]) if get_endpoint else "None"
-    smoke_path_tmpl = get_endpoint["path"] if get_endpoint else ""
-    smoke_qp = json.dumps({k: (v or [""])[0] for k, v in (get_endpoint.get("query_params") or {}).items()},
-                          ensure_ascii=False) if get_endpoint else "{}"
+    # 端到端那一段要经**工具入口**调用，需要工具名与参数名。
+    smoke_tool = get_endpoint.get("tool_name") if get_endpoint else None
+    smoke_kwargs = {}
+    if get_endpoint:
+        for key, values in (get_endpoint.get("query_params") or {}).items():
+            sample = (values or [""])[0]
+            smoke_kwargs[_py_ident(key)] = sample if sample else None
+    # 先把要注入脚本的字面量在 Python 侧算好——嵌套 f-string 里的 {{}} 转义极易出错，
+    # 上一版就因为在 f-string 里写 (get_endpoint or {{}}) 导致 TypeError。
+    smoke_host_literal = json.dumps(get_endpoint["host"]) if get_endpoint else "None"
+    smoke_path_literal = repr(get_endpoint["path"]) if get_endpoint else "''"
+    smoke_params: dict = {}
+    if get_endpoint:
+        for key, values in (get_endpoint.get("query_params") or {}).items():
+            sample = (values or [""])[0]
+            smoke_params[key] = sample
+    smoke_params_literal = json.dumps(smoke_params, ensure_ascii=False)
     files["smoke_test.py"] = (
         '# -*- coding: utf-8 -*-\n'
-        f'"""{site_name} MCP 冒烟自检：调用第一个 GET 工具验证连通与鉴权。"""\n'
+        f'"""{site_name} MCP 冒烟自检（分两段）。\n\n'
+        '改造前只做第一段：直接调 `server._request()` 打一次底层 GET。它验证不了\n'
+        '「工具注册成功、参数绑定正确、返回结构对得上」，而且 HTTP 200 的业务错误页\n'
+        '也会被当成通过 —— 用户看到 "smoke OK" 却拿不到数据。\n\n'
+        '第一段 connectivity：底层 HTTP 是否通、鉴权是否配好（快，失败原因明确）。\n'
+        '第二段 tool_e2e    ：经 MCP 工具入口调用，断言工具可枚举、调用成功、\n'
+        '                     返回不是业务错误形态。\n\n'
+        '退出码：0 全通过 / 1 有失败（可直接用于 CI 或发布前验收）。\n'
+        '"""\n'
         'import asyncio\n'
+        'import json\n'
         'import sys\n'
         'from pathlib import Path\n\n'
         'sys.path.insert(0, str(Path(__file__).resolve().parent))\n'
-        'import server\n\n\n'
-        'async def main() -> None:\n'
-        f'    host = {smoke_host}\n'
+        'import server\n\n'
+        '# 常见「HTTP 200 + 业务失败」形态。命中即判失败——这类响应最容易被误判成通过。\n'
+        'ERROR_FALSE_FLAGS = ("success", "ok")\n'
+        'ERROR_CODES = {"code": (0,), "errcode": (0,)}\n\n\n'
+        'def _looks_like_error(payload) -> str | None:\n'
+        '    """识别业务层错误形态，返回说明；正常返回 None。"""\n'
+        '    if isinstance(payload, dict):\n'
+        '        for key in ERROR_FALSE_FLAGS:\n'
+        '            if key in payload and payload[key] is False:\n'
+        '                return f"{key}=False"\n'
+        '        for key, good in ERROR_CODES.items():\n'
+        '            value = payload.get(key)\n'
+        '            if isinstance(value, int) and not isinstance(value, bool) and value not in good:\n'
+        '                return f"{key}={value}"\n'
+        '        if set(payload) <= {"raw", "status"}:\n'
+        '            return "响应不是 JSON（只有 raw/status），可能是错误页"\n'
+        '    return None\n\n\n'
+        'async def connectivity() -> tuple[bool, str]:\n'
+        '    """第一段：底层 HTTP 连通与鉴权。"""\n'
+        f'    host = {smoke_host_literal}\n'
         '    if not host:\n'
-        '        print("no GET endpoint captured; skipping live smoke")\n'
-        '        return\n'
-        f'    path = {smoke_path_tmpl!r}\n'
+        '        return True, "没有 GET 端点，跳过连通性检查"\n'
+        f'    path = {smoke_path_literal}\n'
         '    for seg in path.split("/"):\n'
         '        if seg.startswith("{"):\n'
         '            path = path.replace(seg, "1")\n'
-        f'    params = {smoke_qp}\n'
-        '    result = await server._request(host, "GET", path, params=params or None)\n'
-        '    print("smoke OK:", str(result)[:300])\n\n\n'
-        'asyncio.run(main())\n')
+        f'    params = {smoke_params_literal}\n'
+        '    try:\n'
+        '        result = await server._request(host, "GET", path, params=params or None)\n'
+        '    except Exception as exc:\n'
+        '        return False, f"请求失败：{type(exc).__name__}: {exc}"\n'
+        '    hint = _looks_like_error(result)\n'
+        '    if hint:\n'
+        '        return False, f"返回了业务错误形态（{hint}）：{str(result)[:200]}"\n'
+        '    return True, f"OK：{str(result)[:200]}"\n\n\n'
+        'async def tool_e2e() -> tuple[bool, str]:\n'
+        '    """第二段：经 MCP 工具入口调用。"""\n'
+        f'    tool_name = {smoke_tool!r}\n'
+        '    if not tool_name:\n'
+        '        return True, "没有可用工具，跳过端到端检查"\n'
+        '    tool = server.mcp._tool_manager.get_tool(tool_name) if hasattr(server.mcp, "_tool_manager") else None\n'
+        '    if tool is None:\n'
+        '        # 不同 fastmcp 版本内部结构不同：退化为「工具能枚举到」这一最基本断言\n'
+        '        names = [t.name for t in await server.mcp.list_tools()]\n'
+        '        if tool_name not in names:\n'
+        '            return False, f"工具 {tool_name} 未注册成功（现有 {len(names)} 个工具）"\n'
+        '        return True, f"工具 {tool_name} 已注册（未能取到调用句柄，仅验证注册）"\n'
+        '    try:\n'
+        f'        result = await server.mcp.call_tool(tool_name, {smoke_kwargs!r})\n'
+        '    except Exception as exc:\n'
+        '        return False, f"工具调用抛异常：{type(exc).__name__}: {exc}"\n'
+        '    hint = _looks_like_error(result)\n'
+        '    if hint:\n'
+        '        return False, f"工具返回业务错误形态（{hint}）：{str(result)[:200]}"\n'
+        '    return True, f"OK：{str(result)[:200]}"\n\n\n'
+        'async def main() -> int:\n'
+        '    failed = False\n'
+        '    for name, step in (("connectivity", connectivity), ("tool_e2e", tool_e2e)):\n'
+        '        try:\n'
+        '            ok, detail = await step()\n'
+        '        except Exception as exc:\n'
+        '            ok, detail = False, f"检查本身异常：{type(exc).__name__}: {exc}"\n'
+        '        print(("[PASS] " if ok else "[FAIL] ") + name + ": " + detail)\n'
+        '        failed = failed or not ok\n'
+        '    print("smoke result:", "FAILED" if failed else "OK")\n'
+        '    return 1 if failed else 0\n\n\n'
+        'if __name__ == "__main__":\n'
+        '    sys.exit(asyncio.run(main()))\n')
     return files
 
 
@@ -1133,12 +1210,29 @@ def generate(
             }
 
     entries, hosts = session_to_registry_entries(analysis, session_id, include_noise=include_noise)
+    selection_problems: list[dict] = []
     if endpoint_ids is not None:
-        by_id = {f"ep_{i + 1:03d}": e for i, e in enumerate(entries)}
-        missing = [i for i in endpoint_ids if i not in by_id]
-        if missing:
-            raise ValueError(f"Unknown endpoint_ids: {', '.join(sorted(missing))}")
-        entries = [by_id[i] for i in endpoint_ids]
+        # 按**分析阶段的原始编号**筛选，再交给过滤后的 entries 匹配。
+        # 不能用「过滤后重新 enumerate」：那会让 ep_00N 指向另一个接口（见 #1）。
+        wanted, selection_problems = select_endpoints_by_id(
+            analysis, endpoint_ids, include_noise=bool(include_noise))
+        not_found = [p for p in selection_problems if p["reason"] == "not_found"]
+        filtered = [p for p in selection_problems if p["reason"] != "not_found"]
+        if not_found and not filtered:
+            raise ValueError(f"Unknown endpoint_ids: {', '.join(sorted(p['endpoint_id'] for p in not_found))}")
+        if not wanted:
+            # 全部存在但都被过滤：不抛异常，回一份说得清的结果，让调用方决定下一步
+            return {
+                "success": False,
+                "error": "endpoints_filtered",
+                "filtered": filtered,
+                "message": (
+                    "选定的端点存在，但按当前规则默认不生成（噪音 / 不可独立调用 / 非 JSON 响应）。"
+                    "如要保留它们，请改用 include_noise=true。"
+                ),
+            }
+        wanted_ids = {str(e.get("endpoint_id")) for e in wanted}
+        entries = [e for e in entries if e.get("analysis_endpoint_id") in wanted_ids]
     site_name = _site_name_from_analysis(session_id, analysis)
     init_project(output_dir, site_name, exist_ok=overwrite)
     set_auth_login(output_dir, analysis.get("auth_login"))
@@ -1157,6 +1251,13 @@ def generate(
     if include_noise:
         out["include_noise"] = True
         out["noise_note"] = "本次生成包含了被标记为噪音的端点（可能含埋点/轮询接口）。"
+    if selection_problems:
+        # 明确区分「已生成」与「被过滤」：用户选了 M 个编号、只生成了 N 个，要说清差在哪。
+        out["filtered"] = selection_problems
+        out["filtered_note"] = (
+            f"选定的端点中有 {len(selection_problems)} 个被默认规则跳过"
+            "（噪音 / 不可独立调用 / 非 JSON 响应）；要保留它们请传 include_noise=true。"
+        )
     return out
 
 

@@ -35,6 +35,7 @@ class Settings:
     # ---- 新增（全部有默认值，旧调用方不受影响） ---------------------------
     over_limit_behavior: str = "drop"          # drop | truncate | store
     script_save_limit: int = 2 * 1024 * 1024   # 0 = 不限制
+    capture_max_queue_bytes: int = 64 * 1024 * 1024
     builtin_noise_rules: bool = True
     include_noise: bool = False
     default_value_gates: str = "strict"        # strict | relaxed | off
@@ -59,6 +60,7 @@ class Settings:
             noise_sample_count=int(values["analysis.noise_sample_count"]),
             over_limit_behavior=str(values["capture.over_limit_behavior"]),
             script_save_limit=int(values["capture.script_save_limit"]),
+            capture_max_queue_bytes=int(values["capture.capture_max_queue_bytes"]),
             builtin_noise_rules=bool(values["analysis.builtin_noise_rules"]),
             include_noise=bool(values["generate.include_noise"]),
             default_value_gates=str(values["generate.default_value_gates"]),
