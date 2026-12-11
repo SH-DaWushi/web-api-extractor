@@ -276,6 +276,29 @@ _FIELDS: tuple[Field, ...] = (
         },
     ),
     Field(
+        "capture.proxy_mode", "enum", "auto", "capture",
+        "抓包浏览器的代理模式",
+        "Chromium 不加参数时会静默跟随系统代理，请求被代理吃掉只表现为 ERR_EMPTY_RESPONSE。"
+        "auto：先直连，代理类失败自动改用系统代理重试一次（两种环境都能通，推荐）；"
+        "direct：只直连；system：只跟随系统代理。",
+        "Proxy mode for the capture browser",
+        "Chromium silently follows the system proxy when launched without flags, and a request "
+        "eaten by the proxy only shows up as ERR_EMPTY_RESPONSE. auto (recommended): start direct, "
+        "fall back to the system proxy once on a proxy-shaped failure; direct: never use a proxy; "
+        "system: always follow the system proxy.",
+        choices=("auto", "direct", "system"),
+        choice_labels={
+            "auto": "自动（先直连，失败自动回退，推荐）",
+            "direct": "直连（不走代理）",
+            "system": "跟随系统代理",
+        },
+        choice_labels_en={
+            "auto": "Auto — direct first, fall back once (recommended)",
+            "direct": "Direct — never use a proxy",
+            "system": "Follow the system proxy",
+        },
+    ),
+    Field(
         "capture.capture_max_queue_bytes", "int", 64 * 1024 * 1024, "capture",
         "写入队列内存预算（字节）",
         "待落盘事件在内存里的总量上限；超出时丢弃最旧的并记录条数。把响应体上限设为 0 时，"

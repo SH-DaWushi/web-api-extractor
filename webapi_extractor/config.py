@@ -36,6 +36,7 @@ class Settings:
     over_limit_behavior: str = "drop"          # drop | truncate | store
     script_save_limit: int = 2 * 1024 * 1024   # 0 = 不限制
     capture_max_queue_bytes: int = 64 * 1024 * 1024
+    proxy_mode: str = "auto"                   # auto | direct | system
     builtin_noise_rules: bool = True
     include_noise: bool = False
     default_value_gates: str = "strict"        # strict | relaxed | off
@@ -61,6 +62,7 @@ class Settings:
             over_limit_behavior=str(values["capture.over_limit_behavior"]),
             script_save_limit=int(values["capture.script_save_limit"]),
             capture_max_queue_bytes=int(values["capture.capture_max_queue_bytes"]),
+            proxy_mode=str(values["capture.proxy_mode"]),
             builtin_noise_rules=bool(values["analysis.builtin_noise_rules"]),
             include_noise=bool(values["generate.include_noise"]),
             default_value_gates=str(values["generate.default_value_gates"]),

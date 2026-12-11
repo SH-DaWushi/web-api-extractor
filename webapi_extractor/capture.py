@@ -12,6 +12,15 @@ from typing import Any
 
 from . import dialog
 from .domain import same_site
+from .proxy_env import (
+    DEFAULT_PROXY_MODE,
+    auto_fallback_notice,
+    both_modes_failed_detail,
+    browser_proxy_args,
+    fallback_proxy_mode,
+    proxy_failure_hint,
+    proxy_failure_kind,
+)
 from .redaction import (
     STANDARD,
     RedactionPolicy,
@@ -60,6 +69,7 @@ class CaptureSession:
         over_limit_behavior: str = "drop",
         script_save_limit: int = 2 * 1024 * 1024,
         max_queue_bytes: int = 64 * 1024 * 1024,
+        proxy_mode: str = DEFAULT_PROXY_MODE,
     ) -> None:
         self.session_id = session_id
         self.url = url
@@ -110,6 +120,9 @@ class CaptureSession:
         self.queued_bytes = 0
         self.dropped_events = 0
         self.stored_bytes = 0
+        # 代理模式：auto（先直连，代理类失败自动回退系统代理）/ direct / system。
+        self.proxy_mode = proxy_mode
+        self.proxy_fallback: dict[str, Any] | None = None
 
     @property
     def directory(self) -> Path:
@@ -146,24 +159,83 @@ class CaptureSession:
             self.startup_phase = "playwright"
             self.playwright = await async_playwright().start()
             state = self.auth_state_path if self.auth_state_path and Path(self.auth_state_path).exists() else None
-            self.startup_phase = "launch"
-            self.browser = await self.playwright.chromium.launch(headless=False)
-            # Issue #14: 不再向目标页面注入任何脚本（原页内控制条已移除）。
-            # 减少侵入、避免被目标站检测，也让 CSP/iframe 场景不再有失效面。
-            self.startup_phase = "context"
-            self.context = await self.browser.new_context(storage_state=state)
-            # Issue #13: 用户直接关闭浏览器时自动收尾。
-            self.browser.on("disconnected", lambda *_: asyncio.create_task(self._on_browser_closed()))
-            self.context.on("page", lambda page: asyncio.create_task(self.attach_page(page)))
-            self.startup_phase = "page"
-            page = await self.context.new_page()
-            await self.attach_page(page)
-            self.startup_phase = "navigate"
-            await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                await self._open_browser_and_first_page(self.proxy_mode, state)
+            except BaseException as first_error:
+                # auto 模式下，若失败信息**像代理问题**，改用系统代理重试**一次**。
+                # 这是本项目最容易踩的坑：Chromium 静默跟随系统代理时，请求被代理吃掉
+                # 只表现为 net::ERR_EMPTY_RESPONSE，看起来像目标站挂了。
+                retry_mode = fallback_proxy_mode(self.proxy_mode)
+                if retry_mode is None or proxy_failure_kind(first_error) is None:
+                    hint = proxy_failure_hint(first_error, mode=self.proxy_mode)
+                    if hint:
+                        raise type(first_error)(f"{first_error}\n\n{hint}") from first_error
+                    raise
+                # 先把上一轮可能留下的浏览器/上下文清掉，否则会同时开两个 Chromium。
+                await self._close_browser_only()
+                try:
+                    await self._open_browser_and_first_page(retry_mode, state)
+                except BaseException as second_error:
+                    raise RuntimeError(both_modes_failed_detail(
+                        self.proxy_mode, retry_mode, first_error, second_error)) from second_error
+                self.proxy_fallback = {
+                    "from": self.proxy_mode,
+                    "to": retry_mode,
+                    "first_error": " ".join(str(first_error).split())[:300],
+                    "notice": auto_fallback_notice(self.proxy_mode, retry_mode),
+                }
             self.startup_phase = "ready"
         except BaseException:
             await self._cleanup(reason="startup_failed")
             raise
+
+    async def _open_browser_and_first_page(self, mode: str, state: Any) -> None:
+        """按给定代理模式启动浏览器并导航到目标页。
+
+        抽成独立方法是为了让 auto 回退能**重放整个流程**——改造前这段是内联的，
+        想重试只能复制一遍，两份实现必然漂移。
+        """
+        self.startup_phase = "launch"
+        self.browser = await self.playwright.chromium.launch(
+            headless=False, args=browser_proxy_args(mode))
+        # Issue #14: 不再向目标页面注入任何脚本（原页内控制条已移除）。
+        # 减少侵入、避免被目标站检测，也让 CSP/iframe 场景不再有失效面。
+        self.startup_phase = "context"
+        # no_viewport=True：Playwright 默认给页面一个固定的 1280x720 viewport，用户拖动
+        # 窗口时 viewport **不跟随**，页面因此不重排——响应式站点还会以移动端/窄屏布局
+        # 渲染，连带着把抓到的内容也变了。设为 True 后 viewport 跟随真实窗口，
+        # 和普通浏览器行为一致。**这个修复曾丢失过一次**：它以「独立分支上的加固」形式
+        # 存在过，但从未合入 main，于是这个 bug 又回来了。
+        #
+        # ignore_https_errors=True：抓包目标常是自签名证书的内网设备，不放开校验则
+        # 第一个 goto 就失败，表现为「浏览器一闪就没了」。
+        self.context = await self.browser.new_context(
+            storage_state=state, ignore_https_errors=True, no_viewport=True)
+        # Issue #13: 用户直接关闭浏览器时自动收尾。
+        self.browser.on("disconnected", lambda *_: asyncio.create_task(self._on_browser_closed()))
+        self.context.on("page", lambda page: asyncio.create_task(self.attach_page(page)))
+        self.startup_phase = "page"
+        page = await self.context.new_page()
+        await self.attach_page(page)
+        self.startup_phase = "navigate"
+        await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+
+    async def _close_browser_only(self) -> None:
+        """只关闭浏览器与上下文，保留 playwright 驱动（供代理回退时重用）。"""
+        try:
+            if self.context is not None:
+                await self.context.close()
+        except Exception:
+            pass
+        self.context = None
+        try:
+            if self.browser is not None:
+                await self.browser.close()
+        except Exception:
+            pass
+        self.browser = None
+        self.pages.clear()
+        self.cdp_sessions.clear()
 
     async def _cleanup(self, reason: str = "cleanup") -> None:
         """释放这个会话持有的全部资源。**幂等**：重复调用安全。
@@ -185,13 +257,19 @@ class CaptureSession:
         for task in (self.idle_task, self.login_task):
             if task is not None and not task.done():
                 task.cancel()
-        # 3. 关闭浏览器与 playwright 驱动进程（顺序不能反）
+        # 3. 关闭上下文、浏览器与 playwright 驱动进程（顺序不能反）
+        try:
+            if self.context is not None:
+                await self.context.close()
+        except Exception:
+            pass
         try:
             if self.browser is not None:
                 await self.browser.close()
         except Exception:
             pass
         self.browser = None
+        self.context = None
         try:
             playwright = getattr(self, "playwright", None)
             if playwright is not None:
@@ -199,7 +277,6 @@ class CaptureSession:
         except Exception:
             pass
         self.playwright = None
-        self.context = None
         self.pages.clear()
         self.cdp_sessions.clear()
         self.emitted_requests.clear()
@@ -615,11 +692,15 @@ class CaptureSession:
                 "over_limit_behavior": self.over_limit_behavior,
                 "script_save_limit": self.script_save_limit,
                 "max_queue_bytes": self.max_queue_bytes,
+                "proxy_mode": self.proxy_mode,
             },
             # 丢弃/截断计数：内容丢失必须可见，而不是让人事后才发现「怎么少了一截」。
             "dropped_events": self.dropped_events,
             "queued_bytes": self.queued_bytes,
         }
+        if self.proxy_fallback:
+            metadata["proxy_fallback"] = self.proxy_fallback
+            metadata["proxy_fallback_note"] = self.proxy_fallback.get("notice")
         if self.dropped_events:
             metadata["dropped_events_note"] = (
                 f"写入队列超出内存预算（{self.max_queue_bytes // 1024} KB），"

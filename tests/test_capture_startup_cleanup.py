@@ -99,7 +99,7 @@ class FakeChromium:
         self.ctx_kw = ctx_kw
         self.browser: FakeBrowser | None = None
 
-    async def launch(self, *, headless: bool = False) -> FakeBrowser:
+    async def launch(self, *, headless: bool = False, args=None) -> FakeBrowser:
         if self.fail_launch:
             raise RuntimeError("chromium launch failed")
         self.browser = FakeBrowser(**self.ctx_kw)
