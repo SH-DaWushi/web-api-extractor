@@ -156,6 +156,7 @@ async def start_capture(
         over_limit_behavior=settings.over_limit_behavior,
         script_save_limit=settings.script_save_limit,
         max_queue_bytes=settings.capture_max_queue_bytes,
+        proxy_mode=settings.proxy_mode,
     )
     capture_sessions[session_id] = capture
     initial_status = "authenticating" if auth_state_path is None else "capturing"
