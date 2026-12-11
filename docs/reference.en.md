@@ -459,6 +459,30 @@ settings page win; keys never saved still honour environment variables.
   tool naming and Chinese descriptions; the repository ships no profiles, and other sites fall back
   to generic derivation.
 
+### How decisions are made (check here first when debugging)
+
+Every endpoint from `analyze_traffic` carries its verdict, and **the basis for each verdict is
+written into `analysis.json`**, so you never have to guess why something was decided:
+
+| Verdict | Basis | Where |
+|---|---|---|
+| Whether auth is required | ① an `Authorization` header; ② a login endpoint (`auth_candidate`); ③ **credential cookies present** | endpoint's `auth_required` |
+| Which cookies are credentials | Three channels: **name** (built-in markers) / **behaviour** (near-full-site coverage + constant value) / **shape** (when samples are sparse, does the value look like a session credential) | `auth_metadata.auth_schemes[host].credential_cookie_names` and `cookie_evidence` (values: `name` / `behavior` / `shape`) |
+| Why an endpoint is not independently callable | OData bound function (path shape) or other flags | endpoint's `not_callable_reason` |
+| Why an endpoint is noise | Built-in rules / size-and-frequency heuristic / site profile | endpoint's `noise` + `review_reasons` |
+
+> **Why credential cookies are not matched by name alone**: intranet systems and OWA have no
+> naming convention — `cadata`, `X-OWA-CANARY`, `SPOIDCRL` and `cf_clearance` contain none of the
+> usual sess/token/auth roots. Name-only matching marks endpoints as "no auth required", and the
+> consequence is **silent**: the generated project imports, starts and lists its tools normally,
+> and only fails with 401 when actually called. Hence the three channels: the behavioural one asks
+> "does this cookie appear on nearly every request with a constant value?" — which is exactly the
+> shape of a session credential — while name matching remains the fallback for sparse samples.
+>
+> The cost is that **a few non-credential cookies may be sent along** (e.g. `ClientId`). That
+> direction is deliberate: sending one extra cookie is usually harmless, whereas missing one makes
+> the whole tool set return 401.
+
 ## Capabilities of the generated sub-MCP
 
 - **Multi-host routing + typed signatures** (query/path samples → `page: int = 1`). By default there
@@ -508,6 +532,7 @@ when you hit one, use a different approach.
 | **Real-time push** | WebSockets are recorded only as "a connection was established"; **frame contents are not captured**, and SSE / streaming responses get no special handling | `capture.py` (subscribes only to `Network.webSocketCreated`) |
 | **File download** | No `Content-Disposition` / attachment handling; downloads are treated like ordinary responses | No implementation |
 | **GraphQL semantics** | Treated as an ordinary POST endpoint; queries / mutations are not expanded | No implementation |
+| **Query-based dispatch (`?action=`)** | Actions distinguished by a query parameter on one path (e.g. OWA's `service.svc?action=GetItem`) are not expanded: endpoints are grouped by `(method, host, path)` and path parameterisation only looks at path segments, so dozens of actions collapse into a single endpoint. `unique` from `analyze_traffic` and the generated `endpoint_count` will look suspiciously small | `analyzer.py` (grouping key) + `project.py` |
 | **protobuf / binary responses** | Not decoded (base64 is used only to compute length), so no structured fields | `capture.py`, `analyzer.py` |
 | **Schemas for large responses** | By default (`drop`) a response over the ceiling is **dropped entirely**; that endpoint has no `response_schema`. Switch `capture.over_limit_behavior` to `truncate` or set the ceiling to 0 to avoid it (see Settings) | `capture.py` |
 | **Memory for very large responses** | A response body is **read into memory whole** before the ceiling is applied; with a ceiling of 0 a single response can occupy all of it. The write queue has a total byte budget (`capture.capture_max_queue_bytes`, oldest events dropped and counted), but an individual response has no memory cap | `capture.py` |
@@ -568,7 +593,7 @@ web-api-extractor/
 ├─ LICENSE                      # Custom terms of use (not SPDX / OSI)
 ├─ .gitignore / .gitattributes  # Ignore runtime artifacts; pin line endings (*.sh must be LF)
 ├─ .vscode/mcp.json             # Registers this server as a stdio MCP server (no absolute local paths)
-├─ tests/                       # pytest suite (41 files)
+├─ tests/                       # pytest suite (42 files)
 └─ webapi_extractor/
    ├─ __main__.py               # CLI: doctor | serve-http | settings | (default) stdio
    ├─ server.py                 # MCP server and tool registration

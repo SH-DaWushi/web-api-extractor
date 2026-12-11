@@ -415,6 +415,28 @@ python -m webapi_extractor settings --no-browser --port 8424
 - **站点档案**：可选的 `webapi_extractor/site_profiles/` 支持为已知站点应用语义化工具
   命名与中文描述；仓库不内置任何档案，其它站点走通用推导。
 
+### 判定依据（排障时先看这里）
+
+`analyze_traffic` 的每个端点都带判定结果，**判定依据也会一并写进 `analysis.json`**，
+不必猜「它为什么这么判」：
+
+| 判定 | 依据 | 在哪看 |
+|---|---|---|
+| 是否需要鉴权 | ① 有 `Authorization` 头；② 登录接口（`auth_candidate`）；③ **携带凭据 Cookie** | 端点的 `auth_required` |
+| 凭据 Cookie 是哪些 | 三条通道：**名字**（内置标记）/ **行为**（全站覆盖 + 值恒定）/ **形态**（样本稀疏时看值是否像会话凭据） | `auth_metadata.auth_schemes[host].credential_cookie_names` 与 `cookie_evidence`（值即 `name` / `behavior` / `shape`） |
+| 端点为何不建议独立生成 | OData 绑定函数（路径形态）或其他标记 | 端点的 `not_callable_reason` |
+| 端点为何是噪音 | 内置规则 / 体积频次启发式 / 站点档案 | 端点的 `noise` + `review_reasons` |
+
+> **凭据 Cookie 为什么不用纯名字匹配**：企业内网与 OWA 这类系统的 Cookie 命名没有统一约定
+> （`cadata` / `X-OWA-CANARY` / `SPOIDCRL` / `cf_clearance` 都不含 sess/token/auth 之类词根）。
+> 只按名字匹配会判成「不需要鉴权」，而后果是**静默的**——生成的工具能 import、能启动、
+> 工具列表正常，只有实际调用才 401。因此改为「名字 + 行为 + 形态」三通道：
+> 行为通道看「该 Cookie 是否出现在几乎全部请求上、且值恒定」，这正是会话凭据的形态；
+> 名字通道作为样本稀疏时的补充。
+>
+> 代价是**可能多带几个非凭据 Cookie 进鉴权头**（如 `ClientId`）。这个方向是刻意选的：
+> 多带一个 Cookie 通常无害，漏判却会让整个工具集全部 401。
+
 ## 生成的子 MCP 自带的能力
 
 - **多域名路由 + 类型化签名**（query/path 样本 → `page: int = 1`）。默认值门槛默认是
@@ -457,6 +479,7 @@ python -m webapi_extractor settings --no-browser --port 8424
 | **实时推送** | WebSocket 只记录「建立连接」，**帧内容不采集**；SSE / 流式响应无专门处理 | `capture.py`（仅订阅 `Network.webSocketCreated`） |
 | **文件下载** | 无 `Content-Disposition` / 附件专门处理，下载与普通响应同样对待 | 无相关实现 |
 | **GraphQL 语义** | 当普通 POST 端点处理，不展开 query / mutation | 无相关实现 |
+| **query 分发（`?action=`）** | 同一路径靠 query 区分动作（如 OWA 的 `service.svc?action=GetItem`）不展开：端点按 `(method, host, path)` 归组，路径参数化只认路径段，于是几十个动作会塌缩成一个端点。`analyze_traffic` 的 `unique` 与生成的 `endpoint_count` 会明显偏小 | `analyzer.py`（归组键）+ `project.py` |
 | **protobuf / 二进制响应** | 不解码（base64 只用于算长度），拿不到结构化字段 | `capture.py`、`analyzer.py` |
 | **大响应拿 Schema** | 默认（`drop`）下超响应上限的响应体**整条丢弃**，该端点没有 `response_schema`。可改用 `capture.over_limit_behavior=truncate` 或上限设 0 来避免（见「设置」一节） | `capture.py` |
 | **超大响应的内存占用** | 响应体是**整条读进内存**再判断是否超限的；上限设 0 时单个响应就会占满内存。写入队列有总字节预算（`capture.capture_max_queue_bytes`，超预算丢最旧并计数），但**单条响应本身**没有内存上限 | `capture.py` |
@@ -513,7 +536,7 @@ WebAPIExtractor/
 ├─ LICENSE                      # 自拟使用条款（非 SPDX / OSI）
 ├─ .gitignore / .gitattributes  # 忽略运行产物；锁定行尾（*.sh 必须为 LF）
 ├─ .vscode/mcp.json             # 把本服务注册为 stdio MCP（无本机绝对路径）
-├─ tests/                       # pytest 套件（41 个文件）
+├─ tests/                       # pytest 套件（42 个文件）
 └─ webapi_extractor/
    ├─ __main__.py               # CLI：doctor | serve-http | settings |（默认）stdio
    ├─ server.py                 # MCP Server 与工具注册
