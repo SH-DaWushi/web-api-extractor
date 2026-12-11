@@ -54,6 +54,19 @@ def _infer_type(values: list) -> str:
 # --------------------------------------------------------------------------- #
 # auth block (plain code text; literals injected via json.dumps)
 # --------------------------------------------------------------------------- #
+def _credential_cookies_for(info: dict | None) -> list[str]:
+    """该 host 需要随请求发送的凭据 Cookie 名单。
+
+    优先用分析层算好的 ``credential_cookie_names``（「名字 + 行为」双通道判定）；
+    只有旧版 registry 没有这个字段时，才退回纯名字匹配。
+    """
+    info = info or {}
+    precomputed = info.get("credential_cookie_names")
+    if isinstance(precomputed, list):
+        return [str(n) for n in precomputed]
+    return [n for n in (info.get("cookie_names") or []) if is_credential_cookie(n)]
+
+
 def _render_auth_block(prefix: str, hosts: dict) -> str:
     hosts_literal = json.dumps({h: f"https://{h}" for h in hosts}, indent=4, ensure_ascii=False)
     # repr() — NOT json.dumps — so None/null renders as a valid Python literal.
@@ -61,9 +74,10 @@ def _render_auth_block(prefix: str, hosts: dict) -> str:
     # Issue #12: 携带**全部**凭据 Cookie，而非只取第一个。
     # Cookie 鉴权是集合语义——实测单独带设备标识类 Cookie 返回 401，
     # 必须整套会话 Cookie 一起发送。埋点类（ai_*/_ga 等）已过滤。
+    # #2：名单来自分析层的双通道判定，不再在这里用名字猜（OWA / SharePoint 那类
+    # 非标准命名会因此拿到空列表，生成的工具根本不发认证）。
     cookie_literal = repr({
-        h: [n for n in ((i or {}).get("cookie_names") or []) if is_credential_cookie(n)]
-        for h, i in hosts.items()
+        h: _credential_cookies_for(i) for h, i in hosts.items()
     })
     return (
         "\nHOSTS = " + hosts_literal +
@@ -859,8 +873,9 @@ def render_server(
                  f"{prefix}_RETRY_UNSAFE_METHODS=false"]
 
     # Cookie 鉴权：按 host 给出该站实际观测到的凭据 Cookie 名，并说明填法
-    cookie_hosts = {h: [n for n in ((info or {}).get("cookie_names") or [])
-                        if is_credential_cookie(n)]
+    # #2：用与 auth block 同一份名单（双通道判定），避免 .env.example 说「用一个」
+    # 而 server.py 里是空列表这种自相矛盾。
+    cookie_hosts = {h: _credential_cookies_for(info)
                     for h, info in (hosts or {}).items()}
     cookie_hosts = {h: n for h, n in cookie_hosts.items() if n}
     if cookie_hosts:

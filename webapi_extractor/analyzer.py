@@ -137,31 +137,240 @@ def credential_cookies_in(header_value: str) -> list[str]:
     return found
 
 
-def _has_credential_cookie(headers: dict[str, Any]) -> bool:
-    """请求头里的 Cookie 是否含疑似凭据（Cookie 头名大小写不敏感）。"""
+def _cookie_pairs(header_value: Any) -> list[tuple[str, str]]:
+    """把 Cookie 头拆成 [(名字, 值)]。"""
+    pairs: list[tuple[str, str]] = []
+    for part in str(header_value or "").split(";"):
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        if name:
+            pairs.append((name, value.strip()))
+    return pairs
+
+
+def _cookie_header(headers: dict[str, Any] | None) -> str:
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "cookie" and value:
+            return str(value)
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# #3 请求体可能不在 postData 里
+#
+# 改造前只读 ``request["postData"]``。但有些协议把载荷放在**请求头**里，最典型的是
+# OWA（Outlook Web App）：31 份真实信封全在 ``x-owa-urlpostdata`` 头里，于是
+# ``request_body_params`` 恒为空、每个动作的入参形状全丢。
+#
+# 抓包层是对的——``capture.jsonl`` 的 headers 完整保留了这些头（脱敏时也不动它们），
+# 数据在，只是分析层没去读。
+#
+# 这里列出常见的「头里藏载荷」形态。只认**解析得出 JSON 对象**的头值，避免把普通头
+# （User-Agent、Accept 等）误当载荷。
+# --------------------------------------------------------------------------- #
+_PAYLOAD_HEADER_NAMES = (
+    "x-owa-urlpostdata",       # OWA / Exchange
+    "x-urlpostdata",
+    "x-request-payload",
+    "x-json-payload",
+    "x-payload",
+)
+
+
+def request_body_text(request: dict[str, Any]) -> str | None:
+    """取请求体文本：优先 ``postData``，其次「头里藏载荷」的已知形态。
+
+    返回值一律是 **JSON 字符串**（头里的值先做 URL 解码），调用方无需区分来源。
+    ``postData`` 存在时行为与改造前完全一致。
+    """
+    post = request.get("postData")
+    if post:
+        return post
+    headers = request.get("headers") or {}
+    lowered = {str(k).lower(): v for k, v in headers.items()}
+    for name in _PAYLOAD_HEADER_NAMES:
+        raw = lowered.get(name)
+        if not raw:
+            continue
+        text = str(raw).strip()
+        # OWA 的值是 URL 编码的 JSON
+        if "%7b" in text.lower() or text.lower().startswith("%7b"):
+            try:
+                text = unquote_plus(text)
+            except Exception:
+                pass
+        # 只接受能解析成 JSON 对象的载荷，避免误认
+        try:
+            parsed = json.loads(text)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, (dict, list)):
+            return text
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# #2 凭据 Cookie 的**行为式**判定（离线版）
+#
+# 改造前只按名字匹配（sess / auth / token / sid / login / jwt / ticket / sso …）。
+# 这套模型对企业内网与 OWA 这类**非标准命名**系统性失效：
+#
+#     OWA 实际 Cookie: cadata / cadataKey / X-OWA-CANARY / ClientId / kanary …
+#     普通站点也漏:    SPOIDCRL（SharePoint）/ cf_clearance（Cloudflare）
+#
+# 名字表永远追不上——每加一个词，就有一百个没加。而漏判的后果是**静默的**：
+# 端点 auth_required=False → 生成的工具根本不发认证 → 一切正常直到实际 401。
+#
+# 离线（只有 capture.jsonl、没有登录前基线）时可用的行为特征是：
+#   **同一站点内，一个 Cookie 出现在该站点几乎全部请求上，且值恒定不变。**
+#   这正是会话凭据的形态；埋点/偏好类 Cookie 不具备这两点（值随机、或只出现在少数请求上）。
+# 名字匹配作为**补充**保留：它仍能覆盖「只抓到一两个请求」的稀疏场景。
+# --------------------------------------------------------------------------- #
+
+#: 明确的埋点/偏好类 Cookie：即使满足「全站恒定」也不当凭据（避免把埋点带进鉴权）。
+#: 注意：`ai_user` 这类埋点 Cookie 的值**是恒定的**（稳定的用户指纹），所以必须在
+#: 行为判定之前用名字排除掉，否则「全站恒定」这条会把它们判成凭据。
+#: 末尾不加 `$` 锚点——埋点名多是前缀族（`ai_` / `_ga` / `_clck…`）。
+_COOKIE_NEVER_CREDENTIAL = re.compile(
+    r"^(?:ai_|_ga|_gid|_gcl|_fbp|_fbc|_clck|_clsk|amplitude|mp_|hj|optimizely"
+    r"|locale|lang|theme|timezone|tz|currency|country|region"
+    r"|consent|cookie_?policy|gdpr|\d+)",
+    re.I,
+)
+
+#: 「全站恒定」的判定门槛：覆盖率至少这么高，才算会话级 Cookie。
+_COOKIE_COVERAGE_MIN = 0.8
+#: 少于这么多个请求时无法可靠判断覆盖率，退回名字匹配 + 单样本形态判断。
+_COOKIE_MIN_SAMPLES = 3
+
+#: 单样本（或样本很少）时的形态门槛：会话 Cookie 的值通常足够长、且不全是数字。
+#: 这条只在**无法做覆盖率判断**时启用；它比名字匹配宽松，但仍能挡掉
+#: ``segment=3`` / ``theme=dark`` 这类短偏好值。
+_COOKIE_VALUE_MIN_LEN = 8
+
+
+def _looks_like_session_value(value: str) -> bool:
+    """单个 Cookie 值是否具备会话凭据的形态（长、非纯数字、非空）。"""
+    if not value or len(value) < _COOKIE_VALUE_MIN_LEN:
+        return False
+    if value.isdigit():
+        return False
+    # 明显的布尔/开关值
+    if value.lower() in {"true", "false", "yes", "no", "on", "off", "dark", "light"}:
+        return False
+    return True
+
+
+def cookie_credential_profile(samples: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """统计一批请求上的 Cookie 出现情况，返回 {名字: 画像}。
+
+    画像字段：``seen``（出现次数）、``coverage``（覆盖率）、``values``（去重后的值集合）、
+    ``constant``（值是否恒定）、``credential``（综合判定）。
+
+    判定分三条通道，任一成立即为凭据（详见模块内注释）：
+      * ``name``     —— 名字命中内置标记（稀疏样本时最可靠）；
+      * ``behavior`` —— 全站恒定（样本足够时最可靠，能覆盖 OWA/SharePoint 的非标准命名）；
+      * ``shape``    —— 样本不足时，值具备会话凭据形态（长、非纯数字）。
+    """
+    total = 0
+    seen: dict[str, int] = {}
+    values: dict[str, set[str]] = {}
+    for request in samples:
+        header = _cookie_header(request.get("headers"))
+        if not header:
+            continue
+        total += 1
+        for name, value in _cookie_pairs(header):
+            seen[name] = seen.get(name, 0) + 1
+            values.setdefault(name, set()).add(value)
+    if total == 0:
+        return {}
+
+    profile: dict[str, dict[str, Any]] = {}
+    for name, count in seen.items():
+        hit_values = values.get(name, set())
+        coverage = count / total
+        constant = len(hit_values) == 1 and "" not in hit_values
+        excluded = bool(_COOKIE_NEVER_CREDENTIAL.match(name))
+        by_name = is_credential_cookie(name)
+        # 行为通道：样本足够时，看「全站覆盖 + 值恒定」。
+        # 还要值够长：`segment=0` / `RowSelected=0` 这类状态位也满足「全站恒定」，
+        # 但它们是短标量，不可能是会话令牌。不加这条会把一堆偏好 Cookie 带进鉴权头
+        # （虽不致命，但会让 .env.example 让人填一堆没用的项）。
+        by_behavior = (
+            not excluded
+            and total >= _COOKIE_MIN_SAMPLES
+            and coverage >= _COOKIE_COVERAGE_MIN
+            and constant
+            and any(_looks_like_session_value(v) for v in hit_values)
+        )
+        # 形态通道：样本不足（常见于只抓到一两个请求）时，覆盖率不可靠，
+        # 退一步看值本身是否具备会话凭据形态。没有这条，稀疏抓包会对非标准命名的
+        # 站点完全失效——而那恰恰是最容易踩坑的场景（内网系统往往请求很少）。
+        by_shape = (
+            not excluded
+            and total < _COOKIE_MIN_SAMPLES
+            and any(_looks_like_session_value(v) for v in hit_values)
+        )
+        matched_by = ("name" if by_name
+                      else "behavior" if by_behavior
+                      else "shape" if by_shape
+                      else None)
+        profile[name] = {
+            "seen": count,
+            "coverage": round(coverage, 3),
+            "values": hit_values,
+            "constant": constant,
+            "credential": matched_by is not None,
+            "matched_by": matched_by,
+        }
+    return profile
+
+
+def credential_cookie_names(profile: dict[str, dict[str, Any]]) -> list[str]:
+    """从画像里挑出凭据 Cookie 名字（保持首次出现顺序）。"""
+    return [name for name, info in profile.items() if info.get("credential")]
+
+
+def _has_credential_cookie(headers: dict[str, Any],
+                           profile: dict[str, dict[str, Any]] | None = None) -> bool:
+    """请求头里的 Cookie 是否含疑似凭据（Cookie 头名大小写不敏感）。
+
+    给了 ``profile``（由 ``cookie_credential_profile`` 从本次抓包整体算得）时，
+    以行为式判定为准；否则退回名字匹配。
+    """
     if not headers:
         return False
     for key, value in headers.items():
-        if str(key).lower() == "cookie" and value:
-            if credential_cookies_in(str(value)):
+        if str(key).lower() != "cookie" or not value:
+            continue
+        if profile:
+            names = [n for n, _ in _cookie_pairs(str(value))]
+            if any(profile.get(n, {}).get("credential") for n in names):
                 return True
+        if credential_cookies_in(str(value)):
+            return True
     return False
 
 
-def _request_needs_auth(request: dict[str, Any]) -> bool:
+def _request_needs_auth(request: dict[str, Any],
+                        profile: dict[str, dict[str, Any]] | None = None) -> bool:
     """单个请求是否携带了鉴权凭据。
 
     三条判据（任一成立即视为需要鉴权）：
       1. 显式 Authorization 头
       2. 抓包阶段标记的 auth_candidate（登录接口、含密码字段等）
-      3. **请求携带疑似凭据的 Cookie**（Issue #12 新增）
+      3. **请求携带凭据 Cookie**（Issue #12 新增；#2 起支持行为式判定，
+         ``profile`` 由 ``cookie_credential_profile`` 给出）
     """
     headers = request.get("headers") or {}
     if headers.get("Authorization") or headers.get("authorization"):
         return True
     if request.get("auth_candidate"):
         return True
-    return _has_credential_cookie(headers)
+    return _has_credential_cookie(headers, profile)
 
 
 # --------------------------------------------------------------------------- #
@@ -183,28 +392,66 @@ _ODATA_FUNCTION_RE = re.compile(
 )
 _ODATA_FUNCTION_NAMESPACES = ("Microsoft.Dynamics.CRM", "Microsoft.OData", "System.")
 
+# 常见静态/服务端资源扩展名。**只在无法从路径形态判断时作兜底**，不作为主要判据：
+# 改造前这里是白名单——不在表里的 `.php` / `.jsp` / `.owa` / `.ashx` / `.do` / `.cfm`
+# 等全部落到「末段有点号即 OData」分支，被误标为不可独立调用并在生成时静默跳过，
+# 而且理由是错的（排障会往 OData 方向查，彻底跑偏）。
+_STATIC_RESOURCE_EXT = re.compile(
+    r"\.(?:json|html?|js|css|xml|txt|csv|pdf|png|jpe?g|gif|svg|ico|woff2?|ttf|map"
+    r"|php\d?|jsp|jspx|asp|aspx|ashx|asmx|axd|svc|do|action|cfm|cgi|pl|py|rb|owa|owa2"
+    r"|gifv|zip|gz|mp4|webp)$",
+    re.I,
+)
+
+# 真正的 OData 绑定函数路径形态：实体段 + 键 `(…)` 在前，命名空间函数在后：
+#   /api/data/v9.0/systemusers(abc)/Microsoft.Dynamics.CRM.RetrievePrincipalAccess
+# 关键特征是「同一路径里既有 (键) 又有带命名空间前缀的点分标识符」。
+_ODATA_BOUND_TAIL_RE = re.compile(
+    r"\([^)]*\)\s*/"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*\s*$"
+)
+
 
 def is_odata_bound_function(path: str) -> bool:
     """路径是否为 OData 绑定函数调用（不适合独立生成工具）。
+
+    判据按「越确定越先判」排列，避免用扩展名猜协议：
+
+      1. 含 OData 命名空间前缀（``Microsoft.Dynamics.CRM.`` / ``System.`` 等）→ 是；
+      2. 形态是「实体(键)/命名空间.函数」→ 是；
+      3. 末段带**已知扩展名** → 不是（这是兜底，不是主判据）；
+      4. 其余「末段含点号」的情况**不再判为 OData**——那可能只是
+         ``/owa/ping.owa``、``/api/user.php`` 这类普通端点。宁可漏判 OData，
+         也不要误判普通端点：漏判的后果只是少一条「不建议独立调用」的提示，
+         误判会让整类端点被静默排除在生成之外。
 
     >>> is_odata_bound_function("/api/data/v9.0/systemusers(abc)/Microsoft.Dynamics.CRM.RetrievePrincipalAccess")
     True
     >>> is_odata_bound_function("/api/data/v9.0/annotations")
     False
+    >>> is_odata_bound_function("/owa/ping.owa")
+    False
+    >>> is_odata_bound_function("/api/user.php")
+    False
     """
     if not path:
         return False
-    # 形态一：显式 OData 命名空间前缀
-    if any(ns in path for ns in _ODATA_FUNCTION_NAMESPACES):
+    bare = path.split("?")[0]
+    # 1) 显式 OData 命名空间前缀——最强信号
+    if any(ns in bare for ns in _ODATA_FUNCTION_NAMESPACES):
         return True
-    # 形态二：末段是点分标识符（Namespace.Function），且不含扩展名特征
-    tail = path.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    # 2) 「实体(键)/命名空间.函数」形态
+    if _ODATA_BOUND_TAIL_RE.search(bare):
+        return True
+    tail = bare.rstrip("/").rsplit("/", 1)[-1]
     if "." not in tail:
         return False
-    # 排除静态资源（含已知扩展名）
-    if re.search(r"\.(json|html|htm|js|css|xml|aspx|axd|svc|asmx)$", tail, re.I):
+    # 3) 带已知扩展名 → 普通资源/服务端脚本，不是 OData
+    if _STATIC_RESOURCE_EXT.search(tail):
         return False
-    return bool(_ODATA_FUNCTION_RE.search(path.split("?")[0]))
+    # 4) 无扩展名的点分末段（如 /api/Foo.Bar）：**不再**当作 OData 绑定函数。
+    #    真正的绑定函数前面必然有 (键) 或命名空间前缀，上面两步已覆盖。
+    return False
 
 
 def has_pagination(query_params: dict[str, Any] | None) -> bool:
@@ -716,6 +963,9 @@ def analyze_capture(
     requests = {event.get("requestId"): event for event in events if event.get("type") == "request"}
     responses = {event.get("requestId"): event for event in events if event.get("type") == "response"}
     bodies = {event.get("requestId"): event for event in events if event.get("type") == "response_body"}
+    # #2：先用**全部**请求算出 Cookie 行为画像，再逐端点判定是否需鉴权。
+    # 画像必须覆盖整批请求——只看单个请求无法判断「是否全站恒定」。
+    cookie_profile = cookie_credential_profile(list(requests.values()))
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     filtered = 0
     auth_candidates: list[dict[str, Any]] = []
@@ -765,7 +1015,8 @@ def analyze_capture(
             total_size = 0
             max_size = 0
             for sample in selected:
-                request_body = sample["request"].get("postData")
+                # #3：载荷也可能在请求头里（如 OWA 的 x-owa-urlpostdata）。
+                request_body = request_body_text(sample["request"])
                 response_body = sample["body"].get("body")
                 size = int(sample["body"].get("size") or 0)
                 total_size += size
@@ -780,8 +1031,9 @@ def analyze_capture(
             endpoint_id = f"ep_{len(endpoints) + 1:03d}"
             # Issue #12: 判定纳入凭据 Cookie（此前只看 Authorization 与 auth_candidate，
             # 导致 CDP 抓到 Cookie 后仍判为无需鉴权）。
+            # #2：凭据 Cookie 的识别改为「名字 + 行为」双通道（见 cookie_credential_profile）。
             auth_required = any(
-                _request_needs_auth(sample["request"]) for sample in selected
+                _request_needs_auth(sample["request"], cookie_profile) for sample in selected
             )
             # Query-parameter samples across all captured URLs of this endpoint —
             # the generator turns these into typed function signatures.
@@ -795,7 +1047,9 @@ def analyze_capture(
             # 但缺参数必然业务报错。
             request_body_params: dict[str, list[str]] = defaultdict(list)
             for sample in selected:
-                for name, raw_value in parse_form_urlencoded(sample["request"].get("postData")) or []:
+                # #3：表单字段同样要能从「头里藏载荷」的来源取到（OWA 那种放 JSON 头里的
+                # 不会被 parse_form_urlencoded 认，自然会跳过）。
+                for name, raw_value in parse_form_urlencoded(request_body_text(sample["request"])) or []:
                     value = unquote_plus(raw_value)
                     if value and value not in request_body_params[name]:
                         request_body_params[name].append(value)
@@ -934,6 +1188,20 @@ def analyze_capture(
                             cookie_names.append(cname)
         if host not in auth_schemes or scheme:
             auth_schemes[host] = {"scheme": scheme or auth_schemes.get(host, {}).get("scheme"), "cookie_names": cookie_names or auth_schemes.get(host, {}).get("cookie_names", [])}
+
+    # #2：把**凭据 Cookie** 的判定结果显式写给生成器。
+    # 生成器此前用 `is_credential_cookie`（纯名字匹配）再次过滤 cookie_names，于是
+    # OWA / SharePoint 这类非标准命名的站点会得到空列表 —— 生成的工具**根本不发认证**，
+    # 而这一切在 import、启动、工具列表上都看不出来，只有实际调用才 401。
+    # 这里按「名字 + 行为」双通道给出名单，生成器直接用这份，不再自己猜。
+    for host, info in auth_schemes.items():
+        names = [n for n in (info.get("cookie_names") or [])
+                 if cookie_profile.get(n, {}).get("credential") or is_credential_cookie(n)]
+        info["credential_cookie_names"] = names
+        info["cookie_evidence"] = {
+            n: (cookie_profile.get(n, {}).get("matched_by") or "name") for n in names
+        }
+
     result = {
         "endpoints": endpoints,
         "auth_login": auth_login,
